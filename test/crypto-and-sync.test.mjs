@@ -74,13 +74,34 @@ test('Production src/sync/crypto.ts: PIN generation, room derivation, E2EE round
   const imposterKey = await cryptoMod.deriveKeyFromPin(otherPin);
   await assert.rejects(() => cryptoMod.decryptPayload(imposterKey, encrypted));
 
-  // Challenge-proof handshake verification
+  // Challenge-proof handshake verification (bound to peerId to block cross-peer replay)
   const challenge = cryptoMod.createAuthChallenge();
-  const validProof = await cryptoMod.computeAuthProof(peerKey, challenge);
-  assert.equal(await cryptoMod.verifyAuthProof(hostKey, challenge, validProof), true);
+  const validProof = await cryptoMod.computeAuthProof(peerKey, challenge, 'peer-second-chair');
+  assert.equal(await cryptoMod.verifyAuthProof(hostKey, challenge, validProof, 'peer-second-chair'), true);
+  assert.equal(
+    await cryptoMod.verifyAuthProof(hostKey, challenge, validProof, 'peer-imposter-replay'),
+    false,
+    'Proof bound to peer-second-chair must fail replay for a different peerId'
+  );
 
-  const badProof = await cryptoMod.computeAuthProof(imposterKey, challenge);
-  assert.equal(await cryptoMod.verifyAuthProof(hostKey, challenge, badProof), false);
+  const badProof = await cryptoMod.computeAuthProof(imposterKey, challenge, 'peer-second-chair');
+  assert.equal(await cryptoMod.verifyAuthProof(hostKey, challenge, badProof, 'peer-second-chair'), false);
+
+  // Split-key zero-knowledge guarantee: roomId depends ONLY on 4-char prefix, never the 8-char secret suffix
+  const codeA = 'K7MPQ9WX3F2B';
+  const codeB = 'K7MPZ8VN4D5C';
+  assert.equal(
+    await cryptoMod.deriveRoomId(codeA),
+    await cryptoMod.deriveRoomId(codeB),
+    'Identical 4-char room prefix must route to same roomId without exposing 8-char secret'
+  );
+  const keyA = await cryptoMod.deriveKeyFromPin(codeA);
+  const keyB = await cryptoMod.deriveKeyFromPin(codeB);
+  const secretEnv = await cryptoMod.encryptPayload(keyA, { whisper: 'Strike #5' });
+  await assert.rejects(
+    () => cryptoMod.decryptPayload(keyB, secretEnv),
+    'Knowing the 4-char room prefix must NOT allow decrypting another secret suffix'
+  );
 });
 
 test('Production src/types/index.ts: isJurorEliminated covers struck, cause_granted, AND hardship dismissed', async () => {
@@ -231,5 +252,48 @@ test('Production src/utils/qrCode.ts: encodes multi-block Version 6–10 URLs (>
   assert.equal(matrix[0][6], true);
   assert.equal(matrix[6][0], true);
   assert.equal(matrix[6][6], true);
+});
+
+test('Production src/utils/csvParser.ts: auto-maps Supplemental Juror Questionnaire (SJQ) columns into Question responses', async () => {
+  const csvMod = await importTsModule('src/utils/csvParser.ts');
+
+  const csvText = [
+    'Juror #,Full Name,Occupation,DOB,Q1: Ever been a party to a lawsuit?,Support hard caps on pain & suffering?',
+    '1,Claire Henderson,Occupational Therapist,05/14/1982,No,No',
+    '2,Gregory Vance,Claims Manager,11/03/1971,"Yes - 2019 subrogation dispute","Strongly favors statutory caps"',
+  ].join('\n');
+
+  const matrix = csvMod.parseDelimitedText(csvText);
+  const { jurors, importedQuestions } = csvMod.parseRosterWithQuestions(matrix, 'case-civ', 1);
+
+  assert.equal(importedQuestions.length, 2, 'Should auto-create 2 SJQ Question records');
+  assert.equal(importedQuestions[0].text, 'Ever been a party to a lawsuit?');
+  assert.equal(importedQuestions[1].text, 'Support hard caps on pain & suffering?');
+
+  const q1Id = importedQuestions[0].id;
+  const q2Id = importedQuestions[1].id;
+
+  assert.equal(jurors[0].responses[q1Id].answeredYes, false);
+  assert.equal(jurors[1].responses[q1Id].answeredYes, true);
+  assert.equal(jurors[1].responses[q1Id].note, '2019 subrogation dispute');
+  assert.equal(jurors[1].responses[q2Id].answeredYes, true);
+  assert.equal(jurors[1].responses[q2Id].note, 'Strongly favors statutory caps');
+});
+
+test('Production src/data/demoCase.ts: provides complete Civil (12-juror) and Criminal (6-juror) interactive demos', async () => {
+  const demoMod = await importTsModule('src/data/demoCase.ts');
+
+  const crim = demoMod.getDemoCaseData('criminal');
+  assert.equal(crim.caseData.caseType, 'criminal');
+  assert.equal(crim.caseData.boxSize, 6);
+  assert.equal(crim.jurors.length, 32);
+
+  const civ = demoMod.getDemoCaseData('civil');
+  assert.equal(civ.caseData.caseType, 'civil');
+  assert.equal(civ.caseData.boxSize, 12);
+  assert.equal(civ.caseData.alternateCount, 2);
+  assert.equal(civ.jurors.length, 24);
+  assert.equal(civ.questions.length, 4);
+  assert.ok(civ.caseData.name.includes('Morales v. Apex'));
 });
 

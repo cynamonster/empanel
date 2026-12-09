@@ -338,10 +338,11 @@ export const CaseProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }, []);
 
   useEffect(() => {
-    if (lastSyncActivity > 0) {
+    // Only broadcast local IndexedDB refresh pings when NOT in a live paired SyncSession
+    if (lastSyncActivity > 0 && syncStatus === 'idle' && !syncRole) {
       notifyLocalTabs();
     }
-  }, [lastSyncActivity]);
+  }, [lastSyncActivity, syncStatus, syncRole]);
 
   // Listen for real-time E2EE sync events from peers
   useEffect(() => {
@@ -384,6 +385,8 @@ export const CaseProvider: React.FC<{ children: React.ReactNode }> = ({ children
         switch (mutation.type) {
           case 'SNAPSHOT': {
             const incomingCase = mutation.payload.activeCase;
+            const targetCaseId = incomingCase?.id || activeCaseRef.current?.id;
+
             if (incomingCase) {
               if (syncSession.getRole() !== 'host' && incomingCase.id !== priorCaseIdRef.current) {
                 syncedCaseIdRef.current = incomingCase.id;
@@ -394,53 +397,60 @@ export const CaseProvider: React.FC<{ children: React.ReactNode }> = ({ children
                 const exists = prev.some(c => c.id === incomingCase.id);
                 return exists ? prev.map(c => (c.id === incomingCase.id ? incomingCase : c)) : [incomingCase, ...prev];
               });
-              await db.cases.put(incomingCase).catch(() => {});
             }
-            const targetCaseId = incomingCase?.id || activeCaseRef.current?.id;
             if (Array.isArray(mutation.payload.jurors)) {
               jurorsRef.current = mutation.payload.jurors;
               setJurors(mutation.payload.jurors);
-              if (targetCaseId) {
-                await db.jurors.where('caseId').equals(targetCaseId).delete().catch(() => {});
-              }
-              if (mutation.payload.jurors.length > 0) {
-                await db.jurors.bulkPut(mutation.payload.jurors).catch(() => {});
-              }
             }
             if (Array.isArray(mutation.payload.questions)) {
               questionsRef.current = mutation.payload.questions;
               setQuestions(mutation.payload.questions);
-              if (targetCaseId) {
-                await db.questions.where('caseId').equals(targetCaseId).delete().catch(() => {});
-              }
-              if (mutation.payload.questions.length > 0) {
-                await db.questions.bulkPut(mutation.payload.questions).catch(() => {});
-              }
             }
             if (Array.isArray(mutation.payload.causeChallenges)) {
               causeChallengesRef.current = mutation.payload.causeChallenges;
               setCauseChallenges(mutation.payload.causeChallenges);
-              if (targetCaseId) {
-                await db.causeChallenges.where('caseId').equals(targetCaseId).delete().catch(() => {});
-              }
-              if (mutation.payload.causeChallenges.length > 0) {
-                await db.causeChallenges.bulkPut(mutation.payload.causeChallenges).catch(() => {});
-              }
             }
             if (Array.isArray(mutation.payload.peremptoryStrikes)) {
               peremptoryStrikesRef.current = mutation.payload.peremptoryStrikes;
               setPeremptoryStrikes(mutation.payload.peremptoryStrikes);
-              if (targetCaseId) {
-                await db.peremptoryStrikes.where('caseId').equals(targetCaseId).delete().catch(() => {});
-              }
-              if (mutation.payload.peremptoryStrikes.length > 0) {
-                await db.peremptoryStrikes.bulkPut(mutation.payload.peremptoryStrikes).catch(() => {});
-              }
             }
             if (mutation.payload.activeQuestionId !== undefined) {
               activeQuestionIdRef.current = mutation.payload.activeQuestionId;
               setActiveQuestionIdState(mutation.payload.activeQuestionId);
             }
+
+            // Atomically persist snapshot inside a single RW transaction so same-origin tabs never observe partial state
+            await db
+              .transaction(
+                'rw',
+                [db.cases, db.jurors, db.questions, db.causeChallenges, db.peremptoryStrikes],
+                async () => {
+                  if (incomingCase) {
+                    await db.cases.put(incomingCase);
+                  }
+                  if (Array.isArray(mutation.payload.jurors)) {
+                    if (targetCaseId) await db.jurors.where('caseId').equals(targetCaseId).delete();
+                    if (mutation.payload.jurors.length > 0) await db.jurors.bulkPut(mutation.payload.jurors);
+                  }
+                  if (Array.isArray(mutation.payload.questions)) {
+                    if (targetCaseId) await db.questions.where('caseId').equals(targetCaseId).delete();
+                    if (mutation.payload.questions.length > 0) await db.questions.bulkPut(mutation.payload.questions);
+                  }
+                  if (Array.isArray(mutation.payload.causeChallenges)) {
+                    if (targetCaseId) await db.causeChallenges.where('caseId').equals(targetCaseId).delete();
+                    if (mutation.payload.causeChallenges.length > 0) {
+                      await db.causeChallenges.bulkPut(mutation.payload.causeChallenges);
+                    }
+                  }
+                  if (Array.isArray(mutation.payload.peremptoryStrikes)) {
+                    if (targetCaseId) await db.peremptoryStrikes.where('caseId').equals(targetCaseId).delete();
+                    if (mutation.payload.peremptoryStrikes.length > 0) {
+                      await db.peremptoryStrikes.bulkPut(mutation.payload.peremptoryStrikes);
+                    }
+                  }
+                }
+              )
+              .catch(() => {});
             break;
           }
 
@@ -1513,6 +1523,11 @@ export const CaseProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   const disconnectSync = () => {
+    const isNonHostViewer = syncRole === 'second_chair' || syncRole === 'podium' || syncRole === 'viewer';
+    const hasCachedSharedCase = Boolean(
+      isNonHostViewer && syncedCaseIdRef.current && syncedCaseIdRef.current !== priorCaseIdRef.current
+    );
+
     clearSavedViewerPin().catch(() => {});
     try {
       localStorage.removeItem('empanel_viewer_role');
@@ -1523,6 +1538,10 @@ export const CaseProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setConnectedPeers([]);
     setSyncStatus('idle');
     setViewMode('table');
+
+    if (hasCachedSharedCase) {
+      setSessionEndedPrompt(true);
+    }
   };
 
   const sendWhisper = async (text: string, priority: 'normal' | 'urgent' = 'normal') => {

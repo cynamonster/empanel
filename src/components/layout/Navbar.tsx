@@ -119,7 +119,7 @@ export const Navbar: React.FC<NavbarProps> = ({
               }
             }}
             disabled={syncRole === 'second_chair'}
-            className="flex items-center space-x-1.5 px-2 sm:px-3 py-1.5 bg-slate-800 hover:bg-slate-750 border border-slate-700 rounded-lg text-xs sm:text-sm font-medium transition-colors disabled:cursor-default max-w-[9.5rem] sm:max-w-[16rem] lg:max-w-[26rem]"
+            className="flex items-center space-x-1 px-2 sm:px-3 py-1.5 bg-slate-800 hover:bg-slate-750 border border-slate-700 rounded-lg text-xs sm:text-sm font-medium transition-colors disabled:cursor-default max-w-[6.25rem] sm:max-w-[15rem] lg:max-w-[26rem]"
             title={syncRole === 'second_chair' ? 'Shared courtroom trial (Active case controlled by host)' : 'Select or switch court case'}
           >
             <span className="truncate text-slate-200">
@@ -176,12 +176,23 @@ export const Navbar: React.FC<NavbarProps> = ({
                 <button
                   onClick={async () => {
                     setShowCaseMenu(false);
-                    await loadDemoCase();
+                    await loadDemoCase('civil');
+                  }}
+                  className="w-full flex items-center justify-center space-x-1.5 px-3 py-1.5 bg-indigo-600/20 hover:bg-indigo-600/30 border border-indigo-500/40 text-indigo-200 rounded-lg text-xs font-medium transition-colors"
+                >
+                  <Sparkles className="w-3.5 h-3.5 text-indigo-400" />
+                  <span>Load Civil Demo (12-Juror Trucking)</span>
+                </button>
+
+                <button
+                  onClick={async () => {
+                    setShowCaseMenu(false);
+                    await loadDemoCase('criminal');
                   }}
                   className="w-full flex items-center justify-center space-x-1.5 px-3 py-1.5 bg-amber-600/20 hover:bg-amber-600/30 border border-amber-500/40 text-amber-200 rounded-lg text-xs font-medium transition-colors"
                 >
                   <Sparkles className="w-3.5 h-3.5 text-amber-400" />
-                  <span>Load Demo Case (6-Juror Criminal)</span>
+                  <span>Load Criminal Demo (6-Juror Felony)</span>
                 </button>
               </div>
             </div>

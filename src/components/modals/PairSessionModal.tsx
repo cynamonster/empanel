@@ -1,23 +1,21 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { useCase } from '../../context/CaseContext';
-import { formatPin, normalizePin, isValidPin } from '../../sync/crypto';
+import { formatPin, normalizePin, isValidPin, PIN_LENGTH } from '../../sync/crypto';
 import { generateQrSvgPath } from '../../utils/qrCode';
 import {
-  ShieldCheck,
   Radio,
   Laptop,
-  CheckCircle2,
   AlertCircle,
   Copy,
   Check,
   RefreshCw,
   X,
   Wifi,
-  Lock,
   ArrowRight,
   QrCode,
   Scale,
-  LayoutGrid
+  User,
+  Lock,
 } from 'lucide-react';
 
 interface PairSessionModalProps {
@@ -35,28 +33,32 @@ export const PairSessionModal: React.FC<PairSessionModalProps> = ({
     syncStatus,
     syncRole,
     syncPin,
-    syncAttempts,
-    syncLatency,
     connectedPeers,
+    peerDisplayName,
+    setPeerDisplayName,
     startHostingSync,
     joinSyncSession,
-    burnSyncRoom,
     disconnectSync,
   } = useCase();
 
   const [tab, setTab] = useState<'host' | 'viewer'>(initialTab);
   const [selectedJoinRole, setSelectedJoinRole] = useState<'second_chair' | 'podium'>('second_chair');
   const [inputPin, setInputPin] = useState('');
+  const [nameDraft, setNameDraft] = useState(peerDisplayName || '');
   const [copied, setCopied] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [lanIp, setLanIp] = useState<string | null>(null);
+  const [lanPort, setLanPort] = useState<number | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const pinInputRef = useRef<HTMLInputElement>(null);
   const prevStatusRef = useRef(syncStatus);
 
-  // Close on Escape key press
+  useEffect(() => {
+    setNameDraft(peerDisplayName || '');
+  }, [peerDisplayName]);
+
   useEffect(() => {
     if (!isOpen) return;
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -68,37 +70,39 @@ export const PairSessionModal: React.FC<PairSessionModalProps> = ({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isOpen, onClose]);
 
-  // Discover LAN IP from dev/preview server when modal is open
   useEffect(() => {
     if (isOpen) {
       fetch('/api/lan-ip')
         .then(res => res.json())
         .then(data => {
           if (data?.ip) setLanIp(data.ip);
+          if (data?.port) setLanPort(data.port);
         })
-        .catch(() => {
-          // Dev API endpoint not available in static CDN mode, fallback silently
-        });
+        .catch(() => {});
     }
   }, [isOpen]);
 
-  // Compute mobile join URL and QR Code SVG path
+  // Fragment-only join URL (#join=XXXX-YYYY-ZZZZ) so secret key material is NEVER transmitted in HTTP requests or server logs
   const mobileJoinUrl = useMemo(() => {
     if (!syncPin) return '';
     const hostname = window.location.hostname;
     const isLocal = hostname === 'localhost' || hostname === '127.0.0.1';
-    const targetHost = (isLocal && lanIp)
-      ? `${lanIp}${window.location.port ? `:${window.location.port}` : ''}`
+    const portPart = window.location.port || (lanPort ? String(lanPort) : '');
+    const targetHost = isLocal && lanIp
+      ? `${lanIp}${portPart ? `:${portPart}` : ''}`
       : window.location.host;
-    return `${window.location.protocol}//${targetHost}/?join=${syncPin}`;
-  }, [syncPin, lanIp]);
+    return `${window.location.protocol}//${targetHost}/#join=${formatPin(syncPin)}`;
+  }, [syncPin, lanIp, lanPort]);
 
   const qrData = useMemo(() => {
     if (!mobileJoinUrl) return null;
-    return generateQrSvgPath(mobileJoinUrl);
+    try {
+      return generateQrSvgPath(mobileJoinUrl);
+    } catch {
+      return null;
+    }
   }, [mobileJoinUrl]);
 
-  // Automatically close modal when connection succeeds
   useEffect(() => {
     if (isOpen) {
       prevStatusRef.current = syncStatus;
@@ -106,39 +110,38 @@ export const PairSessionModal: React.FC<PairSessionModalProps> = ({
   }, [isOpen]);
 
   useEffect(() => {
-    const wasConnected = prevStatusRef.current === 'connected_p2p' || prevStatusRef.current === 'connected_relay';
-    const isNowConnected = syncStatus === 'connected_p2p' || syncStatus === 'connected_relay';
+    const wasConnected =
+      prevStatusRef.current === 'connected_p2p' || prevStatusRef.current === 'connected_relay';
+    const isNowConnected =
+      syncStatus === 'connected_p2p' || syncStatus === 'connected_relay';
 
     if (isOpen && isNowConnected && !wasConnected) {
       setIsSubmitting(false);
-      // Auto-close for viewer upon connecting; keep host open so additional peers can join
-      if (tab === 'viewer' || syncRole === 'viewer') {
+      if (tab === 'viewer' || syncRole === 'second_chair' || syncRole === 'podium' || syncRole === 'viewer') {
         const timer = setTimeout(() => {
           onClose();
-        }, 350);
+        }, 250);
         return () => clearTimeout(timer);
       }
     }
 
     if (isOpen && syncStatus === 'error' && isSubmitting) {
       setIsSubmitting(false);
-      setErrorMessage('Connection failed. Please check the PIN and ensure the host is running.');
+      setErrorMessage('Authentication failed. Verify the 12-character session code on the host screen.');
     }
 
     prevStatusRef.current = syncStatus;
   }, [isOpen, tab, syncRole, syncStatus, isSubmitting, onClose]);
 
-  // Safety timeout for join requests
   useEffect(() => {
     if (!isSubmitting) return;
     const timeout = setTimeout(() => {
       setIsSubmitting(false);
-      setErrorMessage('Connection timed out. Ensure the Second Chair host is running and on the same Wi-Fi.');
+      setErrorMessage('Connection timed out. Ensure the host session is active.');
     }, 15000);
     return () => clearTimeout(timeout);
   }, [isSubmitting]);
 
-  // Initialize tab & auto-generate host PIN if opening in host mode without one
   useEffect(() => {
     if (isOpen) {
       if (initialTab) {
@@ -148,20 +151,19 @@ export const PairSessionModal: React.FC<PairSessionModalProps> = ({
       if (initialTab === 'viewer') {
         setTimeout(() => pinInputRef.current?.focus(), 150);
       } else if (initialTab === 'host' && !syncPin) {
-        startHostingSync().catch(err => {
-          setErrorMessage(err?.message || 'Failed to generate PIN');
+        startHostingSync(nameDraft).catch(err => {
+          setErrorMessage(err?.message || 'Failed to generate session code');
         });
       }
     }
   }, [isOpen, initialTab]);
 
-  // When switching tabs to host, generate PIN if none exists
   const handleSelectHostTab = () => {
     setTab('host');
     setErrorMessage(null);
     if (!syncPin) {
-      startHostingSync().catch(err => {
-        setErrorMessage(err?.message || 'Failed to generate PIN');
+      startHostingSync(nameDraft).catch(err => {
+        setErrorMessage(err?.message || 'Failed to generate session code');
       });
     }
   };
@@ -177,9 +179,9 @@ export const PairSessionModal: React.FC<PairSessionModalProps> = ({
   const handleGenerateFreshPin = async () => {
     try {
       setErrorMessage(null);
-      await startHostingSync();
+      await startHostingSync(nameDraft);
     } catch (e: any) {
-      setErrorMessage(e?.message || 'Failed to generate pairing PIN');
+      setErrorMessage(e?.message || 'Failed to generate pairing code');
     }
   };
 
@@ -187,15 +189,14 @@ export const PairSessionModal: React.FC<PairSessionModalProps> = ({
     e.preventDefault();
     const clean = normalizePin(inputPin);
     if (!isValidPin(clean)) {
-      setErrorMessage('Please enter a valid 6-letter PIN (letters only)');
+      setErrorMessage('Enter a valid 12-character code (XXXX-YYYY-ZZZZ, excluding I, O, 0, 1)');
       return;
     }
 
     setIsSubmitting(true);
     setErrorMessage(null);
     try {
-      await joinSyncSession(clean, selectedJoinRole);
-      // Let the isNowConnected effect auto-close the modal upon handshake completion
+      await joinSyncSession(clean, selectedJoinRole, nameDraft);
     } catch (e: any) {
       setIsSubmitting(false);
       setErrorMessage(e?.message || 'Failed to connect with host session');
@@ -220,14 +221,13 @@ export const PairSessionModal: React.FC<PairSessionModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4"
+      className="no-print fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4"
       onClick={onClose}
     >
       <div
         className="bg-slate-900 border border-slate-750 w-full max-w-lg max-h-[90vh] rounded-2xl shadow-2xl overflow-hidden flex flex-col animate-in fade-in zoom-in-95 duration-200"
         onClick={e => e.stopPropagation()}
       >
-        
         {/* Header */}
         <div className="px-6 py-4 border-b border-slate-800 flex items-center justify-between bg-slate-900/50 flex-shrink-0">
           <div className="flex items-center space-x-3">
@@ -236,14 +236,15 @@ export const PairSessionModal: React.FC<PairSessionModalProps> = ({
             </div>
             <div>
               <h2 className="text-base font-bold text-slate-100 flex items-center gap-2">
-                Session Sync
+                Zero-Knowledge Co-Counsel Sync
               </h2>
               <p className="text-xs text-slate-400">
-                Allow others to join your session
+                Split-key AES-256-GCM pairing • Relay never sees secret key suffix
               </p>
             </div>
           </div>
           <button
+            type="button"
             onClick={onClose}
             className="p-1.5 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800 transition-colors"
           >
@@ -263,7 +264,7 @@ export const PairSessionModal: React.FC<PairSessionModalProps> = ({
             }`}
           >
             <Laptop className="w-4 h-4 text-indigo-400" />
-            <span>Host (Display PIN)</span>
+            <span>Host Session</span>
           </button>
           <button
             type="button"
@@ -275,21 +276,43 @@ export const PairSessionModal: React.FC<PairSessionModalProps> = ({
             }`}
           >
             <Radio className="w-4 h-4 text-amber-400" />
-            <span>Join Session (Enter PIN)</span>
+            <span>Join Session</span>
           </button>
         </div>
 
         {/* Tab Content */}
-        <div className="p-6 space-y-5 overflow-y-auto">
+        <div className="p-6 space-y-4 overflow-y-auto">
+          {/* Team Member Display Name / Attribution */}
+          <div className="bg-slate-950/50 border border-slate-800 rounded-xl p-3">
+            <label className="text-[11px] font-semibold text-slate-300 flex items-center gap-1.5 mb-1.5">
+              <User className="w-3.5 h-3.5 text-indigo-400" />
+              <span>Your Name / Initials (for Strike & Whisper Attribution)</span>
+            </label>
+            <input
+              type="text"
+              placeholder="e.g. J. Rivera (2nd Chair) or K. Park (Lead)"
+              value={nameDraft}
+              onChange={e => {
+                setNameDraft(e.target.value);
+                setPeerDisplayName(e.target.value);
+              }}
+              className="w-full bg-slate-900 border border-slate-700 focus:border-indigo-500 rounded-lg px-3 py-1.5 text-xs text-slate-100 outline-none"
+            />
+          </div>
+
           {tab === 'host' ? (
-            /* HOST (Second Chair) */
             <div className="space-y-4">
+              {errorMessage && (
+                <div className="p-3 bg-rose-950/50 border border-rose-500/40 rounded-xl text-xs text-rose-300 flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 flex-shrink-0 text-rose-400" />
+                  <span>{errorMessage}</span>
+                </div>
+              )}
+
               {syncPin ? (
-                /* Host PIN Active (Keeps showing PIN and QR even when peers connect) */
                 <div className="space-y-4">
-                  {/* Reconnecting Status Banner */}
                   {syncStatus === 'reconnecting' && (
-                    <div className="bg-amber-950/50 border border-amber-500/40 rounded-xl p-3 flex items-center justify-between animate-in fade-in">
+                    <div className="bg-amber-950/50 border border-amber-500/40 rounded-xl p-3 flex items-center justify-between">
                       <div className="flex items-center gap-2">
                         <span className="w-2.5 h-2.5 rounded-full bg-amber-400 animate-ping" />
                         <span className="text-xs font-bold text-amber-300">
@@ -299,85 +322,84 @@ export const PairSessionModal: React.FC<PairSessionModalProps> = ({
                       <button
                         type="button"
                         onClick={disconnectSync}
-                        className="px-2.5 py-1 bg-slate-800 hover:bg-slate-750 text-slate-300 hover:text-rose-300 border border-slate-700 rounded-lg text-xs font-medium transition-colors"
+                        className="px-2.5 py-1 bg-slate-800 hover:bg-slate-750 text-slate-300 hover:text-rose-300 border border-slate-700 rounded-lg text-xs font-medium"
                       >
                         Cancel
                       </button>
                     </div>
                   )}
 
-                  {/* Connected Status Banner & Peer List */}
                   {isConnected && (
-                    <div className="bg-emerald-950/50 border border-emerald-500/40 rounded-xl p-3 space-y-2 animate-in fade-in">
+                    <div className="bg-emerald-950/50 border border-emerald-500/40 rounded-xl p-3 space-y-2">
                       <div className="flex items-center justify-between">
                         <div className="flex items-center gap-2">
                           <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse" />
                           <span className="text-xs font-bold text-emerald-300">
                             {connectedPeers.length > 1
-                              ? `${connectedPeers.length - 1} Devices Connected`
+                              ? `${connectedPeers.length - 1} Co-Counsel Device${connectedPeers.length > 2 ? 's' : ''} Linked`
                               : 'Session Active & Syncing'}
                           </span>
                         </div>
                         <button
                           type="button"
                           onClick={disconnectSync}
-                          className="px-2.5 py-1 bg-slate-800 hover:bg-slate-750 text-slate-300 hover:text-rose-300 border border-slate-700 rounded-lg text-xs font-medium transition-colors"
+                          className="px-2.5 py-1 bg-slate-800 hover:bg-slate-750 text-slate-300 hover:text-rose-300 border border-slate-700 rounded-lg text-xs font-medium"
                         >
                           End Session
                         </button>
                       </div>
 
-                      {/* Peer List Badges */}
-                      {connectedPeers.length > 1 && (
+                      {connectedPeers.length > 0 && (
                         <div className="flex flex-wrap gap-1.5 pt-1 border-t border-emerald-500/20">
-                          {connectedPeers.map(peer => (
-                            <span
-                              key={peer.id}
-                              className={`text-[10px] font-mono px-2 py-0.5 rounded-md border ${
-                                peer.role === 'host'
-                                  ? 'bg-slate-800 border-slate-650 text-slate-300'
-                                  : peer.role === 'second_chair'
-                                  ? 'bg-indigo-900/60 border-indigo-500/50 text-indigo-200'
-                                  : 'bg-amber-900/60 border-amber-500/50 text-amber-200'
-                              }`}
-                            >
-                              {peer.role === 'host'
+                          {connectedPeers.map(peer => {
+                            const roleTag =
+                              peer.role === 'host'
                                 ? '★ Host'
                                 : peer.role === 'second_chair'
-                                ? '2nd Chair (Table)'
-                                : '1st Chair (Podium)'}
-                            </span>
-                          ))}
+                                ? '2nd Chair'
+                                : '1st Chair (Podium)';
+                            return (
+                              <span
+                                key={peer.id}
+                                className={`text-[10px] font-mono px-2 py-0.5 rounded-md border ${
+                                  peer.role === 'host'
+                                    ? 'bg-slate-800 border-slate-650 text-slate-300'
+                                    : peer.role === 'second_chair'
+                                    ? 'bg-indigo-900/60 border-indigo-500/50 text-indigo-200'
+                                    : 'bg-amber-900/60 border-amber-500/50 text-amber-200'
+                                }`}
+                              >
+                                {peer.displayName ? `${peer.displayName} (${roleTag})` : roleTag}
+                              </span>
+                            );
+                          })}
                         </div>
                       )}
                     </div>
                   )}
 
-                  <div className="bg-slate-950/70 border border-slate-800 rounded-2xl p-5 text-center space-y-3">
-                    
-                    {/* PIN Display */}
-                    <div className="flex items-center justify-center gap-3">
-                      <div className="font-mono text-3xl font-black tracking-widest text-indigo-300 bg-slate-900 border-2 border-indigo-500/40 px-5 py-2.5 rounded-2xl shadow-inner select-all">
+                  <div className="bg-slate-950/70 border border-slate-800 rounded-2xl p-4 sm:p-5 text-center space-y-3">
+                    <div className="flex items-center justify-center gap-2.5">
+                      <div className="font-mono text-xl sm:text-2xl font-black tracking-wider text-indigo-300 bg-slate-900 border-2 border-indigo-500/40 px-4 py-2.5 rounded-2xl shadow-inner select-all">
                         {formatPin(syncPin)}
                       </div>
                       <button
+                        type="button"
                         onClick={handleCopyPin}
-                        title="Copy PIN"
+                        title="Copy Session Code"
                         className="p-3 bg-slate-800 hover:bg-slate-750 border border-slate-700 text-slate-300 hover:text-white rounded-xl transition-colors shadow"
                       >
                         {copied ? <Check className="w-5 h-5 text-emerald-400" /> : <Copy className="w-5 h-5" />}
                       </button>
                     </div>
 
-                    <p className="text-xs text-slate-400 max-w-xs mx-auto">
-                      {isConnected
-                        ? 'Share this PIN or QR code to allow additional devices to join this session:'
-                        : 'Enter this PIN on a second device, or scan the QR code below:'}
-                    </p>
+                    <div className="flex items-center justify-center gap-1.5 text-[11px] text-emerald-300/90">
+                      <Lock className="w-3 h-3" />
+                      <span>First 4 chars route room • Last 8 chars derive local AES-256-GCM key</span>
+                    </div>
 
-                    {/* QR Code */}
                     {qrData && (
-                      <div className="pt-2 flex flex-col items-center gap-2.5">
+                      <div className="pt-1 flex flex-col items-center gap-2">
                         <div className="bg-white p-3 rounded-2xl shadow-lg border border-slate-700/50">
                           <svg
                             viewBox={`0 0 ${qrData.size} ${qrData.size}`}
@@ -389,32 +411,24 @@ export const PairSessionModal: React.FC<PairSessionModalProps> = ({
                         </div>
                         <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
                           <QrCode className="w-3.5 h-3.5 text-indigo-400" />
-                          <span>Scan with Phone Camera to Auto-Join</span>
+                          <span>Scan QR to Auto-Join (Fragment `#join` — Never Sent to Server Logs)</span>
                         </div>
                       </div>
                     )}
 
-                    {/* Mobile Join URL */}
                     {mobileJoinUrl && (
-                      <div className="flex flex-col gap-1.5 w-full mt-2">
-                        <div className="flex items-center gap-2 bg-slate-900 border border-slate-850 rounded-xl px-3 py-1.5 text-left">
-                          <span className="text-[11px] font-mono text-slate-300 truncate flex-1 select-all">
-                            {mobileJoinUrl}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={handleCopyUrl}
-                            className="px-2.5 py-1 bg-slate-800 hover:bg-slate-750 text-indigo-300 hover:text-indigo-200 border border-slate-700 rounded-lg text-xs font-medium transition-colors flex items-center gap-1 shrink-0"
-                          >
-                            {copiedUrl ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-                            <span>{copiedUrl ? 'Copied' : 'Copy'}</span>
-                          </button>
-                        </div>
-                        <p className="text-[10px] text-slate-400 text-center">
-                          {window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1'
-                            ? 'Local dev mode: phone must be on the same Wi-Fi. (In production on empanel.app, connects over any network)'
-                            : 'Open this link or visit empanel.app and enter the PIN'}
-                        </p>
+                      <div className="flex items-center gap-2 bg-slate-900 border border-slate-800 rounded-xl px-3 py-1.5 text-left">
+                        <span className="text-[11px] font-mono text-slate-300 truncate flex-1 select-all">
+                          {mobileJoinUrl}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={handleCopyUrl}
+                          className="px-2.5 py-1 bg-slate-800 hover:bg-slate-750 text-indigo-300 border border-slate-700 rounded-lg text-xs font-medium flex items-center gap-1 shrink-0"
+                        >
+                          {copiedUrl ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                          <span>{copiedUrl ? 'Copied' : 'Copy'}</span>
+                        </button>
                       </div>
                     )}
                   </div>
@@ -422,56 +436,49 @@ export const PairSessionModal: React.FC<PairSessionModalProps> = ({
                   <div className="flex items-center justify-between text-xs px-1 text-slate-400">
                     <span className="text-indigo-300 flex items-center gap-2">
                       <Wifi className="w-4 h-4 text-indigo-400 animate-pulse" />
-                      Listening for connections...
+                      Awaiting challenge-authenticated peers...
                     </span>
                     <button
                       type="button"
                       onClick={handleGenerateFreshPin}
-                      className="text-slate-400 hover:text-indigo-300 font-medium flex items-center gap-1 hover:underline text-xs transition-colors"
+                      className="text-slate-400 hover:text-indigo-300 font-medium flex items-center gap-1 hover:underline text-xs"
                     >
                       <RefreshCw className="w-3.5 h-3.5" />
-                      <span>Generate New PIN</span>
+                      <span>Rotate Code</span>
                     </button>
                   </div>
                 </div>
               ) : (
-                /* Loading host state */
                 <div className="text-center py-6">
                   <RefreshCw className="w-6 h-6 animate-spin text-indigo-400 mx-auto" />
-                  <p className="text-xs text-slate-400 mt-2">Generating secure PIN...</p>
+                  <p className="text-xs text-slate-400 mt-2">Generating 12-character session code...</p>
                 </div>
               )}
             </div>
           ) : (
-            /* JOIN SESSION (Second Chair or Podium) */
             <form onSubmit={handleJoin} className="space-y-4">
-              <div className="space-y-3">
+              <div className="space-y-2">
                 <label className="text-xs font-semibold text-slate-300 block">
-                  Enter 6-Letter PIN from Host Console:
+                  Enter 12-Character Session Code from Host Console:
                 </label>
                 <input
                   ref={pinInputRef}
                   type="text"
-                  maxLength={7}
-                  placeholder="ABC-DEF"
+                  maxLength={14}
+                  placeholder="XXXX-YYYY-ZZZZ"
                   value={inputPin}
                   onChange={(e) => {
-                    const raw = e.target.value.replace(/[^A-Za-z]/g, '').toUpperCase();
-                    if (raw.length <= 6) {
-                      setInputPin(raw.length > 3 ? `${raw.slice(0, 3)}-${raw.slice(3)}` : raw);
-                    }
+                    const raw = e.target.value.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, PIN_LENGTH);
+                    setInputPin(formatPin(raw));
                   }}
-                  className="w-full px-4 py-3 bg-slate-950 border-2 border-slate-700 focus:border-indigo-500 rounded-xl font-mono text-center text-3xl tracking-widest text-indigo-300 focus:outline-none focus:ring-4 focus:ring-indigo-500/20"
+                  className="w-full px-4 py-3 bg-slate-950 border-2 border-slate-700 focus:border-indigo-500 rounded-xl font-mono text-center text-xl sm:text-2xl tracking-wider text-indigo-300 focus:outline-none focus:ring-4 focus:ring-indigo-500/20"
                 />
-                <p className="text-xs text-slate-400 text-center">
-                  Look at the host screen to find the 6-letter PIN or scan the QR code.
-                </p>
               </div>
 
               {/* Role Selection */}
-              <div className="space-y-1.5 pt-1">
+              <div className="space-y-1.5">
                 <label className="text-xs font-semibold text-slate-300 block">
-                  Select Your Role for this Session:
+                  Select Your Courtroom Role:
                 </label>
                 <div className="grid grid-cols-2 gap-2.5">
                   <button
@@ -506,7 +513,7 @@ export const PairSessionModal: React.FC<PairSessionModalProps> = ({
                       <span>First Chair (Podium)</span>
                     </div>
                     <p className="text-[10px] leading-tight text-slate-400">
-                      Glanceable lectern view with giant juror cards & whisper cues
+                      Glanceable lectern view with jury box, pool & silent whispers
                     </p>
                   </button>
                 </div>
@@ -521,13 +528,13 @@ export const PairSessionModal: React.FC<PairSessionModalProps> = ({
 
               <button
                 type="submit"
-                disabled={isSubmitting || normalizePin(inputPin).length !== 6}
+                disabled={isSubmitting || normalizePin(inputPin).length !== PIN_LENGTH}
                 className="w-full py-3.5 bg-gradient-to-r from-indigo-600 to-indigo-500 hover:from-indigo-500 hover:to-indigo-400 disabled:opacity-40 text-white font-semibold rounded-xl text-sm shadow-lg shadow-indigo-600/30 transition-all flex items-center justify-center gap-2"
               >
                 {isSubmitting ? (
                   <>
                     <RefreshCw className="w-4 h-4 animate-spin" />
-                    <span>Connecting to Courtroom Session...</span>
+                    <span>Authenticating & Connecting...</span>
                   </>
                 ) : (
                   <>

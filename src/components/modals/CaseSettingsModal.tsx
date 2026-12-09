@@ -68,6 +68,15 @@ export const CaseSettingsModal: React.FC<CaseSettingsModalProps> = ({ isOpen, on
     }
   }, [isOpen, activeCase?.id]);
 
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isOpen, onClose]);
+
   if (!isOpen || !activeCase) return null;
 
   const applyPreset = (type: 'civil' | 'criminal') => {

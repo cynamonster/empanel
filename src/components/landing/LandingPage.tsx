@@ -19,11 +19,11 @@ import {
   Laptop
 } from 'lucide-react';
 import { db } from '../../db';
-import { normalizePin, isValidPin } from '../../sync/crypto';
+import { formatPin, normalizePin, isValidPin, PIN_LENGTH } from '../../sync/crypto';
 
 interface LandingPageProps {
   onLaunchApp: () => void;
-  onLaunchDemo: () => void;
+  onLaunchDemo: (variant?: 'criminal' | 'civil') => void;
   onJoinSession: (pin: string) => void;
 }
 
@@ -49,7 +49,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
     e.preventDefault();
     const clean = normalizePin(pairPin);
     if (!isValidPin(clean)) {
-      setPinError('Please enter a valid 4-letter PIN');
+      setPinError('Enter a valid 12-character code (XXXX-YYYY-ZZZZ, excluding I, O, 0, 1)');
       return;
     }
     setPinError('');
@@ -59,23 +59,23 @@ export const LandingPage: React.FC<LandingPageProps> = ({
   const faqs = [
     {
       q: 'Does Empanel require Wi-Fi or cellular service in the courtroom?',
-      a: 'No. Empanel is 100% offline-first. All seating charts, strike tallies, and juror notes are persisted directly in your local browser IndexedDB. If you are in a basement courtroom or an air-gapped facility with zero connectivity, the full workspace functions without interruption.'
+      a: 'No. Empanel is 100% offline-first. The service worker precaches the complete application bundle on first load, and all seating charts, strike tallies, and juror notes live in persistent IndexedDB on your device.'
     },
     {
       q: 'How does Lead Counsel at the podium sync with Second Chair at counsel table?',
-      a: 'Second Chair creates an ephemeral session and shares a 4-letter PIN (or QR code). Lead Counsel connects from any smartphone, tablet, or secondary laptop using zero-knowledge end-to-end encryption (AES-256-GCM). Devices connect directly over local Wi-Fi / hotspot, or via our zero-logging fallback relay.'
+      a: 'Second Chair hosts an ephemeral session with a 12-character split-key code (XXXX-YYYY-ZZZZ) or fragment-only #join QR code. Only the 4-character prefix routes the WebSocket room; the 8-character secret suffix never leaves your devices and derives a 256-bit WebCrypto AES-GCM key via 210,000-round PBKDF2.'
     },
     {
       q: 'Is confidential juror and strategy data stored on your cloud servers?',
-      a: 'Never. Empanel maintains strict adherence to ABA Model Rule 1.6 (Confidentiality) and attorney work-product privilege. There is no cloud database, no user tracking, and no server-side retention. Real-time pairing keys are derived locally on-device and never transmitted to any server.'
+      a: 'Never. Designed around ABA Model Rule 1.6 and attorney work-product protection, Empanel has zero cloud databases, zero third-party STUN/analytics servers, and built-in one-click BYOD storage purge when a co-counsel tablet disconnects.'
     },
     {
-      q: 'Can I import prospective juror lists provided by the court clerk?',
-      a: 'Yes. Empanel includes an automated CSV intake parser with intelligent column auto-mapping for Juror #, Name, Age/Birth Year, Occupation, Employer, City/Zip, and Education.'
+      q: 'Can I import clerk rosters, questionnaires, and print official strike sheets?',
+      a: 'Yes. Empanel auto-maps clerk CSV/TSV rosters (including full DOBs), imports custom Supplemental Juror Questionnaire columns directly as group questions, and formats clean black-on-white printable strike sheets and Batson summaries.'
     },
     {
       q: 'Can Empanel be installed as a native app on iPad, Mac, and Windows?',
-      a: 'Yes! Empanel is a Progressive Web App (PWA). In Safari on iPad/Mac or Chrome/Edge on Windows, tap "Add to Home Screen" or the Install icon in the address bar to install it as a standalone, distraction-free courtroom app.'
+      a: 'Yes! Empanel is an installable Progressive Web App (PWA). In Safari on iPad/Mac or Chrome/Edge on Windows, tap "Add to Home Screen" or the Install icon in the address bar to launch it as a standalone courtroom app.'
     }
   ];
 
@@ -147,7 +147,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
           </p>
 
           {/* Action CTAs */}
-          <div className="flex flex-col sm:flex-row items-center justify-center gap-3.5 mb-12">
+          <div className="flex flex-col sm:flex-row flex-wrap items-center justify-center gap-3 mb-12">
             <button
               onClick={onLaunchApp}
               className="w-full sm:w-auto px-6 py-3.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-base shadow-xl shadow-indigo-600/25 transition-all flex items-center justify-center space-x-2 group"
@@ -157,30 +157,41 @@ export const LandingPage: React.FC<LandingPageProps> = ({
             </button>
 
             <button
-              onClick={onLaunchDemo}
-              className="w-full sm:w-auto px-6 py-3.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-slate-200 border border-slate-700 font-semibold text-base transition-all flex items-center justify-center space-x-2 shadow-sm"
+              onClick={() => onLaunchDemo('civil')}
+              className="w-full sm:w-auto px-5 py-3.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-slate-100 border border-indigo-500/40 font-semibold text-sm sm:text-base transition-all flex items-center justify-center space-x-2 shadow-sm"
+            >
+              <Play className="w-4 h-4 text-indigo-400 fill-indigo-400/20" />
+              <span>Civil Demo (Morales v. Apex • 12-Juror)</span>
+            </button>
+
+            <button
+              onClick={() => onLaunchDemo('criminal')}
+              className="w-full sm:w-auto px-5 py-3.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-slate-200 border border-slate-700 font-semibold text-sm sm:text-base transition-all flex items-center justify-center space-x-2 shadow-sm"
             >
               <Play className="w-4 h-4 text-emerald-400 fill-emerald-400/20" />
-              <span>Try Interactive Demo (State v. Henderson)</span>
+              <span>Criminal Demo (State v. Vance • 6-Juror)</span>
             </button>
           </div>
 
-          {/* Quick PIN Pairing Bar */}
-          <div className="max-w-md mx-auto p-3.5 rounded-2xl bg-slate-900/90 border border-slate-800 shadow-xl backdrop-blur">
+          {/* Quick Session Code Pairing Bar */}
+          <div className="max-w-lg mx-auto p-3.5 rounded-2xl bg-slate-900/90 border border-slate-800 shadow-xl backdrop-blur">
             <form onSubmit={handlePairSubmit} className="flex flex-col sm:flex-row items-center gap-2">
               <div className="flex-1 w-full text-left">
                 <label htmlFor="landing-pin" className="block text-[11px] font-semibold text-slate-400 mb-1 ml-1 uppercase tracking-wider">
-                  Quick Join Active Trial Session
+                  Quick Join Active Trial Session (12-Char Split-Key Code)
                 </label>
                 <div className="relative">
                   <input
                     id="landing-pin"
                     type="text"
-                    maxLength={4}
+                    maxLength={14}
                     value={pairPin}
-                    onChange={(e) => setPairPin(e.target.value.toUpperCase())}
-                    placeholder="Enter 4-Letter PIN"
-                    className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white font-mono text-center tracking-widest uppercase placeholder:tracking-normal placeholder:text-slate-500 text-sm focus:outline-none focus:border-indigo-500"
+                    onChange={(e) => {
+                      const raw = e.target.value.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, PIN_LENGTH);
+                      setPairPin(formatPin(raw));
+                    }}
+                    placeholder="XXXX-YYYY-ZZZZ"
+                    className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white font-mono text-center tracking-wider uppercase placeholder:tracking-normal placeholder:text-slate-500 text-sm focus:outline-none focus:border-indigo-500"
                   />
                 </div>
               </div>
@@ -251,7 +262,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
 
             <div className="mt-3 text-center">
               <span className="text-[11px] text-slate-500 font-mono">
-                Click "Try Interactive Demo" above to interact with full 18-seat panels, strike logs, and whisper cues.
+                Choose the 12-juror Civil Demo or 6-juror Criminal Demo above to explore live strike logs, Batson tracking, printable sheets, and whisper cues.
               </span>
             </div>
           </div>
@@ -366,7 +377,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                   <Lock className="w-4 h-4" />
                 </div>
                 <div>
-                  <span className="font-semibold text-white">4-Letter Ephemeral PIN:</span> Zero account creation or registration. Connect in 2 seconds with a simple code or QR scan.
+                  <span className="font-semibold text-white">Split-Key Ephemeral Pairing:</span> Zero accounts required. Pair via fragment `#join` QR scan or 12-character code where the 8-character encryption secret never touches the relay.
                 </div>
               </div>
             </div>
@@ -487,11 +498,18 @@ export const LandingPage: React.FC<LandingPageProps> = ({
               <ArrowRight className="w-4 h-4" />
             </button>
             <button
-              onClick={onLaunchDemo}
-              className="w-full sm:w-auto px-6 py-3 rounded-xl bg-slate-900 hover:bg-slate-800 text-slate-200 border border-slate-700 font-semibold text-sm transition-all flex items-center justify-center space-x-2"
+              onClick={() => onLaunchDemo('civil')}
+              className="w-full sm:w-auto px-5 py-3 rounded-xl bg-slate-900 hover:bg-slate-800 text-slate-200 border border-indigo-500/40 font-semibold text-sm transition-all flex items-center justify-center space-x-2"
+            >
+              <Play className="w-4 h-4 text-indigo-400 fill-indigo-400/20" />
+              <span>Civil Trial Demo</span>
+            </button>
+            <button
+              onClick={() => onLaunchDemo('criminal')}
+              className="w-full sm:w-auto px-5 py-3 rounded-xl bg-slate-900 hover:bg-slate-800 text-slate-200 border border-slate-700 font-semibold text-sm transition-all flex items-center justify-center space-x-2"
             >
               <Play className="w-4 h-4 text-emerald-400 fill-emerald-400/20" />
-              <span>Explore Interactive Demo</span>
+              <span>Criminal Trial Demo</span>
             </button>
           </div>
         </div>
@@ -506,8 +524,11 @@ export const LandingPage: React.FC<LandingPageProps> = ({
             <span>— The Voir Dire Command Center</span>
           </div>
           <div className="flex items-center space-x-6 text-slate-400">
-            <button onClick={onLaunchDemo} className="hover:text-indigo-300 transition-colors">
-              Interactive Demo
+            <button onClick={() => onLaunchDemo('civil')} className="hover:text-indigo-300 transition-colors">
+              Civil Demo
+            </button>
+            <button onClick={() => onLaunchDemo('criminal')} className="hover:text-indigo-300 transition-colors">
+              Criminal Demo
             </button>
             <button onClick={onLaunchApp} className="hover:text-indigo-300 transition-colors">
               Courtroom Console

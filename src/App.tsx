@@ -18,6 +18,17 @@ import { CourtroomPrintSheet } from './components/print/CourtroomPrintSheet';
 import { normalizePin, isValidPin } from './sync/crypto';
 import { MessageSquare } from 'lucide-react';
 
+function extractJoinPinFromLocation(): string | null {
+  if (typeof window === 'undefined') return null;
+  if (window.location.hash && window.location.hash.length > 1) {
+    const hashParams = new URLSearchParams(window.location.hash.slice(1));
+    const hPin = hashParams.get('join') || hashParams.get('pin');
+    if (hPin) return hPin;
+  }
+  const searchParams = new URLSearchParams(window.location.search);
+  return searchParams.get('join') || searchParams.get('pin');
+}
+
 interface CourtroomWorkspaceProps {
   onReturnToLanding: () => void;
 }
@@ -46,16 +57,14 @@ const CourtroomWorkspace: React.FC<CourtroomWorkspaceProps> = ({ onReturnToLandi
     return false;
   });
 
-  // Auto-connect if URL contains ?join=PIN or ?pin=PIN
+  // Auto-connect if URL fragment (#join=CODE) or query contains a valid pairing code
   useEffect(() => {
     try {
-      const params = new URLSearchParams(window.location.search);
-      const joinPin = params.get('join') || params.get('pin');
+      const joinPin = extractJoinPinFromLocation();
       if (joinPin && syncRole !== 'host') {
         const clean = normalizePin(joinPin);
         if (isValidPin(clean)) {
-          const newUrl = window.location.pathname;
-          window.history.replaceState({}, '', newUrl);
+          window.history.replaceState({}, '', window.location.pathname);
           joinSyncSession(clean, 'second_chair').catch(err => {
             console.error('Auto-join from URL failed', err);
           });
@@ -167,9 +176,8 @@ const MainApp: React.FC = () => {
   const [activeView, setActiveView] = useState<'landing' | 'courtroom'>(() => {
     try {
       if (typeof window !== 'undefined') {
+        if (extractJoinPinFromLocation()) return 'courtroom';
         const params = new URLSearchParams(window.location.search);
-        // Direct trial pairing from link
-        if (params.get('join') || params.get('pin')) return 'courtroom';
         // Explicit demo or view override
         if (params.get('demo') || params.get('view') === 'courtroom' || params.get('view') === 'app') return 'courtroom';
         // Installed standalone PWA launch
@@ -188,12 +196,15 @@ const MainApp: React.FC = () => {
     return 'landing';
   });
 
-  // Handle URL ?demo=true auto-load
+  // Handle URL ?demo=true|criminal|civil auto-load
   useEffect(() => {
     try {
       const params = new URLSearchParams(window.location.search);
-      if (params.get('demo') === 'true' || params.get('demo') === '1') {
-        loadDemoCase();
+      const demoParam = params.get('demo');
+      if (demoParam === 'civil') {
+        loadDemoCase('civil');
+      } else if (demoParam === 'true' || demoParam === '1' || demoParam === 'criminal') {
+        loadDemoCase('criminal');
       }
     } catch (e) {}
   }, []);
@@ -202,8 +213,8 @@ const MainApp: React.FC = () => {
     setActiveView('courtroom');
   };
 
-  const handleLaunchDemo = async () => {
-    await loadDemoCase();
+  const handleLaunchDemo = async (variant: 'criminal' | 'civil' = 'criminal') => {
+    await loadDemoCase(variant);
     setActiveView('courtroom');
   };
 

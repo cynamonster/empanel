@@ -1,29 +1,29 @@
 # Empanel
 
-An offline-first web app to assist trial attorneys in real time during courtroom *voir dire* (jury selection).
+An offline-first Progressive Web App (PWA) built for criminal and civil trial attorneys during live courtroom *voir dire* (jury selection).
 
-## Features
+## Key Capabilities
 
-- **Courtroom Seating Views**:
-  - **Prospective Panel**: 6 or 12-juror box with interactive front/back rows and alternate juror bench.
-  - **Venire Gallery Grid**: Configurable gallery with central aisle and courtroom orientation (#1 at bottom-left).
+- **Courtroom Spatial Seating & Touch Ergonomics**:
+  - **Prospective Panel**: 6, 8, 12, or 14-juror box with front/back tiers and separate alternate juror bench.
+  - **Venire Gallery Grid**: Configurable benches, central walkway aisle (`Aisle ON/OFF`), and courtroom perspective (`Juror #1` at bottom-left).
+  - **Desktop & iPad Touch Support**: `@dnd-kit` pointer + touch drag-and-drop, tap-to-seat/swap selectors, and responsive `<1024px` slide-over juror dossier drawer.
 - **Auto-Pull & Dynamic Reordering**:
-  - Eliminating a juror automatically slides subsequent panel jurors over.
-  - Alternates automatically promote into the open panel end seat.
-  - Next sequential unstruck juror from the pool refills the alternate bench.
-  - Hardware-accelerated FLIP animations smoothly glide cards to their new positions.
-- **Strategic Strike Console**:
-  - Real-time peremptory strike countdowns (Prosecution & Defense) and cause challenges.
-  - Built-in demographic tracking and Batson challenge log.
-  - Quick-strike gavel buttons directly on seated cards.
-- **Group Question Hand-Raise Logger**:
-  - 1-click tracking of juror responses during group questioning.
-- **Offline-First & Undo/Redo**:
-  - Full IndexedDB persistence via Dexie.js (works 100% offline in courtroom).
-  - Undo/Redo history stack (`⌘Z` / `Ctrl+Z`, `⌘⇧Z` / `Ctrl+Shift+Z`).
-  - CSV export and full JSON backup/restore.
-- **Built-in Demo Mode**:
-  - 1-click pre-configured 6-juror criminal trial (*State of Texas v. Marcus Vance*).
+  - Striking or excusing a seated juror automatically slides subsequent panel seats down, promotes `Alternate 1` into the panel, and pulls the next sequential eligible juror from the pool (strictly skipping struck, cause-excused, and hardship-dismissed jurors).
+- **Strategic Strike Console, Cause Preservation & Printable Sheets**:
+  - Real-time peremptory strike counters (`Plaintiff`/`Prosecution` vs. `Defense`) with soft-cap supplemental strikes (`Extra +N`) and separate alternate strike tracking.
+  - Appellate cause challenge rulings (`Granted`, `Denied`, `Pending` + `Our Side` vs. `Opposing Counsel`), court hardship excusals (`EXCUSED`), and *Batson / J.E.B.* demographic distribution tables.
+  - Clean black-on-white `@media print` **Official Voir Dire Seating Chart & Peremptory Strike Sheet**.
+- **Roster & Supplemental Juror Questionnaire (SJQ) Intake**:
+  - Automated CSV/TSV parser supporting clerk rosters, full `MM/DD/YYYY` & `YYYY-MM-DD` DOB calculation, and automatic mapping of custom SJQ columns into group questions and juror responses.
+- **Zero-Knowledge Split-Key Co-Counsel Sync & Podium Mode**:
+  - Ephemeral 12-character split-key codes (`XXXX-YYYY-ZZZZ`) and `#join` URL-fragment QR pairing: only the 4-character prefix routes the WebSocket room, while the 8-character secret derives a non-extractable WebCrypto AES-256-GCM key via 210,000-round PBKDF2.
+  - Dynamic 256-bit host challenge nonces, ID-deduplicated mutations, two-way silent whispers with team member attribution, live Group Question hand-raise sync, and one-click BYOD local storage purge on session end.
+- **Offline-First & Data Safety**:
+  - Build-time precached PWA service worker (caches all hashed JS/CSS chunks + raster icons on first load), persistent IndexedDB (`navigator.storage.persist()`), formula-safe full CSV export, and JSON backup/restore.
+- **Dual Interactive Trial Demos**:
+  - **Civil Trial (12-Juror)**: *Elena Morales v. Apex Freight & Logistics Corp.*
+  - **Criminal Trial (6-Juror)**: *State of Texas v. Marcus Vance*
 
 ## Getting Started
 
@@ -34,13 +34,9 @@ npm install
 # Run local development server
 npm run dev
 
-# Build for production
+# Run production build
 npm run build
+
+# Run production unit & integration test suite
+npm test
 ```
-
-## Tech Stack
-
-- **React 18** + **TypeScript**
-- **Vite 6** + **Tailwind CSS**
-- **Dexie.js** (IndexedDB)
-- **Lucide Icons**

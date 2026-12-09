@@ -1,12 +1,15 @@
 import type { Case, Juror, Question, CauseChallenge, PeremptoryStrikeAction } from '../types';
 
-export function getDemoCaseData(_variant: 'criminal' | 'civil' = 'criminal'): {
+export function getDemoCaseData(variant: 'criminal' | 'civil' = 'criminal'): {
   caseData: Case;
   jurors: Juror[];
   questions: Question[];
   causeChallenges: CauseChallenge[];
   peremptoryStrikes: PeremptoryStrikeAction[];
 } {
+  if (variant === 'civil') {
+    return getCivilDemoCaseData();
+  }
   const caseId = `demo-case-${Date.now()}`;
   const now = Date.now();
 
@@ -244,6 +247,235 @@ export function getDemoCaseData(_variant: 'criminal' | 'civil' = 'criminal'): {
       round: 1,
       timestamp: now - 1200000,
       notes: 'State peremptory strike: juror expressed vocal skepticism toward police search protocols.',
+    },
+  ];
+
+  return {
+    caseData,
+    jurors,
+    questions,
+    causeChallenges,
+    peremptoryStrikes,
+  };
+}
+
+function getCivilDemoCaseData(): {
+  caseData: Case;
+  jurors: Juror[];
+  questions: Question[];
+  causeChallenges: CauseChallenge[];
+  peremptoryStrikes: PeremptoryStrikeAction[];
+} {
+  const caseId = `demo-civil-${Date.now()}`;
+  const now = Date.now();
+
+  const caseData: Case = {
+    id: caseId,
+    name: 'Elena Morales v. Apex Freight & Logistics Corp. (Civil Demo)',
+    caseNumber: '24-CV-4190',
+    court: '250th Civil District Court',
+    judge: 'Hon. Evelyn Sterling',
+    caseType: 'civil',
+    ourSide: 'plaintiff_prosecution',
+    plaintiffStrikesAllowed: 3,
+    defenseStrikesAllowed: 3,
+    alternateStrikesAllowed: 1,
+    layoutMode: 'box',
+    boxSize: 12,
+    alternateCount: 2,
+    gridRows: 4,
+    gridCols: 8,
+    galleryGutters: '1',
+    galleryOrigin: 'bottom-left',
+    autoFillPanel: true,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  const questions: Question[] = [
+    {
+      id: `q-civ-1-${caseId}`,
+      caseId,
+      text: 'Do you believe there should be a strict dollar cap on non-economic pain, suffering, or physical impairment damages regardless of the evidence?',
+      category: 'Damages & Tort Reform',
+      order: 1,
+      createdAt: now,
+    },
+    {
+      id: `q-civ-2-${caseId}`,
+      caseId,
+      text: 'Have you or an immediate family member ever worked in commercial trucking, fleet safety, or casualty insurance claims handling?',
+      category: 'Industry & Claims Background',
+      order: 2,
+      createdAt: now + 1,
+    },
+    {
+      id: `q-civ-3-${caseId}`,
+      caseId,
+      text: 'Have you or a close family member ever suffered a serious spine or orthopedic injury requiring surgery or long-term rehabilitation?',
+      category: 'Medical & Injury Experience',
+      order: 3,
+      createdAt: now + 2,
+    },
+    {
+      id: `q-civ-4-${caseId}`,
+      caseId,
+      text: 'Can you apply the civil burden of proof — preponderance of the evidence (more likely true than not, >50%) — rather than criminal beyond a reasonable doubt?',
+      category: 'Civil Burden of Proof',
+      order: 4,
+      createdAt: now + 3,
+    },
+  ];
+
+  const rawJurors = [
+    { num: '1', name: 'Claire Henderson', age: '44', g: 'Female', race: 'Caucasian', occ: 'Occupational Therapist', emp: 'St. David’s Rehab', area: 'Central Austin', rating: 3, notes: 'Treats post-collision spinal injuries daily. Understands chronic pain and lifelong mobility limits.' },
+    { num: '2', name: 'gregory Vance', age: '55', g: 'Male', race: 'Caucasian', occ: 'Regional Claims Manager', emp: 'Travelers Insurance', area: 'Northwest County', rating: -3, notes: 'Evaluates commercial auto liability claims. Stated most soft-tissue/spine lawsuits are inflated.' },
+    { num: '3', name: 'Mateo Silva', age: '37', g: 'Male', race: 'Hispanic', occ: 'OSHA Safety Inspector', emp: 'State Workplace Safety', area: 'South Austin', rating: 2, notes: 'Strong believer in strict corporate hours-of-service compliance and driver log audits.' },
+    { num: '4', name: 'Denise Washington', age: '51', g: 'Female', race: 'African American', occ: 'Public School Principal', emp: 'Austin ISD', area: 'East Austin', rating: 2, notes: 'Empathetic, articulate leader. Confirmed comfortable awarding multi-million damages if proven.' },
+    { num: '5', name: 'Richard Sterling', age: '63', g: 'Male', race: 'Caucasian', occ: 'Small Business Owner', emp: 'Sterling HVAC Fleet', area: 'West County', rating: -2, notes: 'Operates 14 service vans; complained vocally about rising commercial fleet insurance premiums.' },
+    { num: '6', name: 'Priya Nair', age: '34', g: 'Female', race: 'South Asian', occ: 'Biomedical Product Manager', emp: 'Medtronic', area: 'North Austin', rating: 1, notes: 'Analytical, understands surgical hardware costs and future medical life-care projections.' },
+    { num: '7', name: 'Lawrence Boone', age: '59', g: 'Male', race: 'Caucasian', occ: 'VP of Supply Chain', emp: 'Apex Partner Vendor', area: 'Westlake', rating: -3, notes: 'Disclosed ongoing freight brokerage contract with defendant Apex Freight; admitted financial partiality.' },
+    { num: '8', name: 'Monica Alvarez', age: '29', g: 'Female', race: 'Hispanic', occ: 'Pediatric ICU Nurse', emp: 'Dell Children’s', area: 'South County', rating: 2, notes: 'Compassion-oriented; father was injured by a fatigued commercial driver in 2018.' },
+    { num: '9', name: 'Trevor Jenkins', age: '41', g: 'Male', race: 'Caucasian', occ: 'Civil Structural Engineer', emp: 'AECOM', area: 'Central Austin', rating: 0, notes: 'Wants accident reconstruction physics and ECM black-box braking telemetry before deciding fault.' },
+    { num: '10', name: 'Keisha Brooks', age: '46', g: 'Female', race: 'African American', occ: 'Senior Union Steward', emp: 'Communications Workers', area: 'Northeast County', rating: 2, notes: 'Skeptical of companies pressuring drivers to cut safety corners to hit delivery quotas.' },
+    { num: '11', name: 'Daniel Kim', age: '32', g: 'Male', race: 'Asian', occ: 'Actuarial Analyst', emp: 'Milliman', area: 'Downtown', rating: -1, notes: 'Comfortable with economic lost-wage tables, hesitant on quantifying intangible pain and suffering.' },
+    { num: '12', name: 'Margaret O’Malley', age: '66', g: 'Female', race: 'Caucasian', occ: 'Retired Librarian', emp: 'City of Austin', area: 'Central Austin', rating: 1, notes: 'Attentive note-taker; affirmed >50% preponderance standard without hesitation.' },
+    { num: '13', name: 'julian Castro', age: '48', g: 'Male', race: 'Hispanic', occ: 'Commercial Airline Mechanic', emp: 'Southwest Airlines', area: 'Southeast County', rating: 2, notes: 'Strict maintenance-log mindset: if pre-trip brake inspection was skipped, company owns the risk.' },
+    { num: '14', name: 'Victoria Chen', age: '39', g: 'Female', race: 'Asian', occ: 'Corporate Controller', emp: 'Oracle', area: 'Northwest County', rating: -1, notes: 'Leans conservative on noneconomic multipliers; prefers itemized medical bills.' },
+    { num: '15', name: 'harold Jennings', age: '70', g: 'Male', race: 'Caucasian', occ: 'Retired Long-Haul Driver', emp: 'Teamsters / ABF', area: 'South County', rating: 1, notes: '40 years CDL accident-free. Dislikes reckless carriers that falsify electronic logging devices.' },
+    { num: '16', name: 'Samantha Price', age: '31', g: 'Female', race: 'Caucasian', occ: 'UX Researcher', emp: 'Indeed', area: 'East Austin', rating: 1, notes: 'Open-minded, thoughtful questions on human fatigue and reaction times.' },
+    { num: '17', name: 'Derrick Coleman', age: '43', g: 'Male', race: 'African American', occ: 'IT Infrastructure Lead', emp: 'UT System', area: 'North County', rating: 1, notes: 'Methodical, zero issue with civil burden of proof.' },
+    { num: '18', name: 'brett Holloway', age: '52', g: 'Male', race: 'Caucasian', occ: 'Risk Management Consultant', emp: 'Gallagher', area: 'West County', rating: -2, notes: 'Advises corporate clients on tort exposure; strongly favors damage caps.' },
+    { num: '19', name: 'Elena Petrova', age: '36', g: 'Female', race: 'Caucasian', occ: 'Pharmacist', emp: 'H-E-B Health', area: 'Central Austin', rating: 1, notes: 'Familiar with long-term neuropathic pain management regimens.' },
+    { num: '20', name: 'Carlos Mendoza', age: '27', g: 'Male', race: 'Hispanic', occ: 'Architectural Designer', emp: 'Gensler', area: 'South Austin', rating: 1, notes: 'Fair, engaged, nodded during discussion of full accountability.' },
+    { num: '21', name: 'Sandra Mitchell', age: '58', g: 'Female', race: 'Caucasian', occ: 'Medical Billing Auditor', emp: 'Ascension', area: 'North County', rating: 0, notes: 'Scrutinizes hospital chargemaster rates vs. negotiated insurance rates.' },
+    { num: '22', name: 'marcus Bell', age: '49', g: 'Male', race: 'African American', occ: 'Fire Battalion Chief', emp: 'Austin Fire Dept', area: 'East County', rating: 2, notes: 'Has responded to dozens of 18-wheeler highway underride crashes; values highway safety.' },
+    { num: '23', name: 'Hannah Abbott', age: '26', g: 'Female', race: 'Caucasian', occ: 'Nonprofit Grant Writer', emp: 'United Way', area: 'Central Austin', rating: 2, notes: 'Compassionate toward permanent quality-of-life losses.' },
+    { num: '24', name: 'wei Zhang', age: '45', g: 'Male', race: 'Asian', occ: 'Semiconductor Process Lead', emp: 'Samsung', area: 'Northeast County', rating: 0, notes: 'Data-driven; wants clear causal link from medical experts.' },
+  ];
+
+  const q1Id = questions[0].id;
+  const q2Id = questions[1].id;
+  const q3Id = questions[2].id;
+  const q4Id = questions[3].id;
+
+  const q1Yes = new Set(['2', '5', '11', '14', '18']);
+  const q2Yes = new Set(['2', '5', '7', '15', '18']);
+  const q3Yes = new Set(['1', '6', '8', '13', '19', '22']);
+  const q4Yes = new Set(['1', '3', '4', '6', '8', '9', '10', '12', '13', '15', '16', '17', '19', '20', '22', '23', '24']);
+
+  // 12-juror box + 2 alternates after:
+  // - #2 Struck by Plaintiff (Round 1)
+  // - #4 Struck by Defense (Round 1)
+  // - #7 Excused for Cause (Financial connection to Defendant)
+  // Seated 1..12: 1, 3, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15 | Alternates 1..2: 16, 17
+  const seatedOrder = ['1', '3', '5', '6', '8', '9', '10', '11', '12', '13', '14', '15'];
+  const altOrder = ['16', '17'];
+
+  const jurors: Juror[] = rawJurors.map((item, idx) => {
+    const cleanName = item.name.replace(/^\w/, c => c.toUpperCase());
+    let status: Juror['status'] = 'active';
+    let seatNumber: number | undefined;
+    let isAlternate = false;
+    let statusNotes: string | undefined;
+
+    if (item.num === '2') {
+      status = 'struck_plaintiff';
+      statusNotes = 'Peremptory Strike Round 1 (Plaintiff)';
+    } else if (item.num === '4') {
+      status = 'struck_defense';
+      statusNotes = 'Peremptory Strike Round 1 (Defense)';
+    } else if (item.num === '7') {
+      status = 'cause_granted';
+      statusNotes = 'Cause Challenge (Our Side): Ongoing vendor contract with Defendant (GRANTED)';
+    } else if (seatedOrder.includes(item.num)) {
+      status = 'seated';
+      seatNumber = seatedOrder.indexOf(item.num) + 1;
+    } else if (altOrder.includes(item.num)) {
+      status = 'alternate';
+      seatNumber = altOrder.indexOf(item.num) + 1;
+      isAlternate = true;
+    }
+
+    let strikeIntent: Juror['strikeIntent'] = 'none';
+    let strikeIntentNote: string | undefined;
+    if (item.num === '5') {
+      strikeIntent = 'strike_peremptory';
+      strikeIntentNote = 'Fleet owner vocal about commercial auto insurance costs; strong defense lean on Seat 3';
+    } else if (item.num === '18') {
+      strikeIntent = 'strike_cause';
+      strikeIntentNote = 'Stated categorical support for hard caps regardless of judge’s instructions';
+    }
+
+    return {
+      id: `juror-${caseId}-${item.num}`,
+      caseId,
+      jurorNumber: item.num,
+      fullName: cleanName,
+      age: item.age,
+      gender: item.g,
+      raceEthnicity: item.race,
+      occupation: item.occ,
+      employer: item.emp,
+      areaOfCounty: item.area,
+      cityState: item.area,
+      cityOrZip: item.area,
+      rating: item.rating,
+      status,
+      statusNotes,
+      strikeIntent,
+      strikeIntentNote,
+      notes: item.notes,
+      seatNumber,
+      isAlternate,
+      responses: {
+        [q1Id]: { answeredYes: q1Yes.has(item.num) },
+        [q2Id]: { answeredYes: q2Yes.has(item.num) },
+        [q3Id]: { answeredYes: q3Yes.has(item.num) },
+        [q4Id]: { answeredYes: q4Yes.has(item.num) },
+      },
+      createdAt: now + idx,
+      updatedAt: now + idx,
+    };
+  });
+
+  const causeChallenges: CauseChallenge[] = [
+    {
+      id: `cause-civ-1-${caseId}`,
+      caseId,
+      jurorId: `juror-${caseId}-7`,
+      jurorNumber: '7',
+      jurorName: 'Lawrence Boone',
+      raisedBy: 'our_side',
+      grounds: 'Disclosed active commercial freight contract with defendant Apex Freight & Logistics Corp. and admitted inability to sit impartially.',
+      ruling: 'granted',
+      judgeComment: 'Excused for direct pecuniary interest and actual bias.',
+      timestamp: now - 3600000,
+    },
+  ];
+
+  const peremptoryStrikes: PeremptoryStrikeAction[] = [
+    {
+      id: `strike-civ-1-${caseId}`,
+      caseId,
+      jurorId: `juror-${caseId}-2`,
+      jurorNumber: '2',
+      jurorName: 'Gregory Vance',
+      side: 'plaintiff_prosecution',
+      round: 1,
+      timestamp: now - 1800000,
+      notes: 'Plaintiff Round 1: Commercial auto casualty claims manager predisposed against spinal injury claims.',
+    },
+    {
+      id: `strike-civ-2-${caseId}`,
+      caseId,
+      jurorId: `juror-${caseId}-4`,
+      jurorNumber: '4',
+      jurorName: 'Denise Washington',
+      side: 'defense',
+      round: 1,
+      timestamp: now - 1200000,
+      notes: 'Defense Round 1: Strong foreperson profile receptive to full non-economic damages.',
     },
   ];
 

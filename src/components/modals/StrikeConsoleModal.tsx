@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { useCase } from '../../context/CaseContext';
 import { isJurorEliminated } from '../../types';
 import {
@@ -26,6 +26,15 @@ export const StrikeConsoleModal: React.FC<StrikeConsoleModalProps> = ({ isOpen, 
   } = useCase();
 
   const [activeTab, setActiveTab] = useState<'strikes' | 'recommendations' | 'causes' | 'batson'>('recommendations');
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isOpen, onClose]);
 
   if (!isOpen || !activeCase) return null;
 

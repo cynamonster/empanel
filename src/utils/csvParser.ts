@@ -1,4 +1,4 @@
-import type { Juror } from '../types';
+import type { Juror, Question } from '../types';
 
 export interface ParsedJurorData {
   jurorNumber: string;
@@ -170,13 +170,39 @@ function findIndex(headers: string[], regexPatterns: RegExp[]): number {
   });
 }
 
-export function mapRowsToJurors(matrix: string[][], caseId: string): Juror[] {
-  if (matrix.length === 0) return [];
+export function parseQuestionnaireResponseCell(
+  rawCell: string | undefined
+): { answeredYes: boolean; note?: string } | null {
+  if (!rawCell) return null;
+  const trimmed = rawCell.trim();
+  if (!trimmed || /^(-|n\/a|none|blank)$/i.test(trimmed)) return null;
 
-  // Determine if first row is header
+  const yesMatch = trimmed.match(/^(?:yes|y|true|1)(?:[\s:—\-–,]+(.*))?$/i);
+  if (yesMatch) {
+    const extra = yesMatch[1]?.trim();
+    return { answeredYes: true, note: extra || undefined };
+  }
+
+  const noMatch = trimmed.match(/^(?:no|n|false|0)(?:[\s:—\-–,]+(.*))?$/i);
+  if (noMatch) {
+    const extra = noMatch[1]?.trim();
+    return { answeredYes: false, note: extra || undefined };
+  }
+
+  // Substantive written SJQ answer: flag affirmative response with full text preserved as note
+  return { answeredYes: true, note: trimmed };
+}
+
+export function parseRosterWithQuestions(
+  matrix: string[][],
+  caseId: string,
+  startingQuestionOrder = 1
+): { jurors: Juror[]; importedQuestions: Question[] } {
+  if (matrix.length === 0) return { jurors: [], importedQuestions: [] };
+
   const firstRow = matrix[0];
-  const hasHeader = firstRow.some(cell => 
-    /^(juror|number|no|name|age|occ|job|city|zip|gender|race|sex|status|seat)/i.test(cell.trim())
+  const hasHeader = firstRow.some(cell =>
+    /^(juror|number|no|name|age|dob|birth|occ|job|city|zip|gender|race|sex|status|seat|q\d)/i.test(cell.trim())
   );
 
   let headers: string[] = [];
@@ -186,29 +212,73 @@ export function mapRowsToJurors(matrix: string[][], caseId: string): Juror[] {
     headers = firstRow;
     dataRows = matrix.slice(1);
   } else {
-    // Synthetic headers based on common 1-indexed format: Juror #, Full Name, Occupation, Birth Year, Gender, Area of County
     headers = ['Juror #', 'Full Name', 'Occupation', 'Birth Year', 'Gender', 'Area of County'];
     dataRows = matrix;
   }
 
-  const numIdx = findIndex(headers, [/jurorno/, /jurornum/, /badge/, /juror/, /no/, /number/, /id/]);
-  const nameIdx = findIndex(headers, [/fullname/, /name/, /jurorname/, /prospectivejuror/]);
-  const birthYearIdx = findIndex(headers, [/birthyear/, /birth/, /dobyear/, /yob/, /yearofbirth/]);
-  const ageIdx = findIndex(headers, [/age/, /dob/]);
-  const genderIdx = findIndex(headers, [/gender/, /sex/]);
-  const raceIdx = findIndex(headers, [/race/, /ethnicity/]);
-  const occIdx = findIndex(headers, [/occupation/, /job/, /title/, /profession/]);
+  const numIdx = findIndex(headers, [/jurorno/, /jurornum/, /badge/, /^juror$/, /^no$/, /^number$/, /^id$/]);
+  const nameIdx = findIndex(headers, [/fullname/, /^name$/, /jurorname/, /prospectivejuror/]);
+  const birthYearIdx = findIndex(headers, [/birthyear/, /^birth$/, /dobyear/, /^yob$/, /yearofbirth/]);
+  const ageIdx = findIndex(headers, [/^age$/, /^dob$/, /dateofbirth/]);
+  const genderIdx = findIndex(headers, [/^gender$/, /^sex$/]);
+  const raceIdx = findIndex(headers, [/^race/, /ethnicity/]);
+  const occIdx = findIndex(headers, [/occupation/, /^job$/, /^title$/, /profession/]);
   const empIdx = findIndex(headers, [/employer/, /company/]);
-  const cityIdx = findIndex(headers, [/area/, /county/, /precinct/, /district/, /city/, /state/, /residence/, /address/]);
+  const cityIdx = findIndex(headers, [/^area/, /county/, /precinct/, /district/, /^city/, /^state$/, /residence/, /address/, /zip/]);
   const maritalIdx = findIndex(headers, [/marital/, /spouse/]);
   const eduIdx = findIndex(headers, [/education/, /degree/, /school/]);
+  const priorJuryIdx = findIndex(headers, [/priorjury/, /juryservice/]);
+  const notesIdx = findIndex(headers, [/^notes$/, /generalnotes/, /^comments$/]);
+
+  const claimedIndices = new Set(
+    [
+      numIdx,
+      nameIdx,
+      birthYearIdx,
+      ageIdx,
+      genderIdx,
+      raceIdx,
+      occIdx,
+      empIdx,
+      cityIdx,
+      maritalIdx,
+      eduIdx,
+      priorJuryIdx,
+      notesIdx,
+    ].filter(i => i !== -1)
+  );
 
   const timestamp = Date.now();
+  const importedQuestions: Question[] = [];
+  const questionColMap: { colIdx: number; questionId: string }[] = [];
 
-  return dataRows.map((row, index) => {
+  if (hasHeader) {
+    headers.forEach((rawHeader, colIdx) => {
+      if (claimedIndices.has(colIdx)) return;
+      const cleanHeader = rawHeader.trim();
+      if (!cleanHeader) return;
+      // Skip system export metadata columns so re-importing an Empanel CSV doesn't duplicate internal fields as questions
+      if (/^(status|seat\s*number|seat\s*assignment|rating|strike\s*plan|court\s*ruling|cause\s*\/)/i.test(cleanHeader)) {
+        return;
+      }
+      const qText = cleanHeader.replace(/^Q\d+\s*[:.\-]\s*/i, '').trim() || cleanHeader;
+      const qId = `q-sjq-${timestamp}-${colIdx}`;
+      importedQuestions.push({
+        id: qId,
+        caseId,
+        text: qText,
+        category: 'Questionnaire',
+        order: startingQuestionOrder + importedQuestions.length,
+        createdAt: timestamp + colIdx,
+      });
+      questionColMap.push({ colIdx, questionId: qId });
+    });
+  }
+
+  const jurors: Juror[] = dataRows.map((row, index) => {
     const rawNumber = numIdx !== -1 && row[numIdx] ? row[numIdx] : String(index + 1);
     const jurorNumber = rawNumber.replace(/[^0-9A-Za-z-]/g, '').trim() || String(index + 1);
-    
+
     let fullName = '';
     if (nameIdx !== -1 && row[nameIdx]) {
       fullName = row[nameIdx];
@@ -218,7 +288,7 @@ export function mapRowsToJurors(matrix: string[][], caseId: string): Juror[] {
       fullName = `Juror #${jurorNumber}`;
     }
 
-    const rawAgeOrBirth = birthYearIdx !== -1 ? row[birthYearIdx] : (ageIdx !== -1 ? row[ageIdx] : undefined);
+    const rawAgeOrBirth = birthYearIdx !== -1 ? row[birthYearIdx] : ageIdx !== -1 ? row[ageIdx] : undefined;
     const { age, birthYear } = parseJurorAgeAndBirthYear(rawAgeOrBirth);
     const gender = genderIdx !== -1 ? row[genderIdx] : undefined;
     const raceEthnicity = raceIdx !== -1 ? row[raceIdx] : undefined;
@@ -227,6 +297,16 @@ export function mapRowsToJurors(matrix: string[][], caseId: string): Juror[] {
     const cityOrZip = cityIdx !== -1 ? row[cityIdx] : undefined;
     const maritalStatus = maritalIdx !== -1 ? row[maritalIdx] : undefined;
     const education = eduIdx !== -1 ? row[eduIdx] : undefined;
+    const priorJuryService = priorJuryIdx !== -1 ? row[priorJuryIdx] : undefined;
+    const notes = notesIdx !== -1 && row[notesIdx] ? row[notesIdx].trim() : '';
+
+    const responses: Record<string, { answeredYes: boolean; note?: string }> = {};
+    for (const { colIdx, questionId } of questionColMap) {
+      const parsedResp = parseQuestionnaireResponseCell(row[colIdx]);
+      if (parsedResp) {
+        responses[questionId] = parsedResp;
+      }
+    }
 
     return {
       id: `juror-${caseId}-${jurorNumber}-${Math.random().toString(36).substring(2, 6)}`,
@@ -244,12 +324,19 @@ export function mapRowsToJurors(matrix: string[][], caseId: string): Juror[] {
       cityOrZip: cityOrZip ? cityOrZip.trim() : undefined,
       maritalStatus: maritalStatus ? maritalStatus.trim() : undefined,
       education: education ? education.trim() : undefined,
+      priorJuryService: priorJuryService ? priorJuryService.trim() : undefined,
       rating: 0,
       status: 'active',
-      notes: '',
-      responses: {},
+      notes,
+      responses,
       createdAt: timestamp + index,
       updatedAt: timestamp + index,
     };
   });
+
+  return { jurors, importedQuestions };
+}
+
+export function mapRowsToJurors(matrix: string[][], caseId: string): Juror[] {
+  return parseRosterWithQuestions(matrix, caseId).jurors;
 }

@@ -62,9 +62,9 @@ type SyncWireMutation = SyncMutation & {
 };
 
 type SignalingMessage =
-  | { type: 'PEER_JOIN'; peerId: string; role: SyncRole; displayName?: string; proof?: string }
-  | { type: 'AUTH_CHALLENGE'; challenge: string; targetPeerId?: string }
-  | { type: 'AUTH_PROOF'; proof: string; peerId?: string; displayName?: string }
+  | { type: 'PEER_JOIN'; peerId: string; role: SyncRole; displayName?: string }
+  | { type: 'AUTH_CHALLENGE'; challenge: string; targetPeerId: string; hostId: string }
+  | { type: 'AUTH_PROOF'; proof: string; peerId: string; role?: SyncRole; displayName?: string }
   | { type: 'AUTH_SUCCESS'; peerId?: string; hostId?: string }
   | { type: 'AUTH_FAIL'; peerId?: string; message?: string }
   | { type: 'BURN_ROOM' }
@@ -87,13 +87,10 @@ export interface SyncSessionEvents {
   onHostDisconnected?: () => void;
 }
 
+// Zero third-party STUN servers by default: local LAN WebRTC connects directly via host ICE
+// candidates, while cross-network devices route opaque AES-256-GCM envelopes via `/api/relay`.
 const RTC_CONFIG: RTCConfiguration = {
-  iceServers: [
-    { urls: 'stun:stun.l.google.com:19302' },
-    { urls: 'stun:stun1.l.google.com:19302' },
-    { urls: 'stun:stun2.l.google.com:19302' },
-    { urls: 'stun:stun.cloudflare.com:3478' },
-  ],
+  iceServers: [],
 };
 
 const MAX_SEEN_MUTATION_IDS = 1000;
@@ -107,7 +104,6 @@ export class SyncSession {
   private pin: string | null = null;
   private roomId: string | null = null;
   private cryptoKey: EmpanelKey | null = null;
-  private authProof: string | null = null;
   private status: SyncStatus = 'idle';
   private peers: Map<string, ConnectedPeer> = new Map();
 
@@ -119,7 +115,7 @@ export class SyncSession {
   private seenMutationIds: Set<string> = new Set();
   private mutationSeq: number = 0;
 
-  private currentAuthChallenge: string | null = null;
+  private pendingChallenges: Map<string, string> = new Map();
   private events: SyncSessionEvents = {};
   private pingInterval: ReturnType<typeof setInterval> | null = null;
   private joinRetryInterval: ReturnType<typeof setInterval> | null = null;
@@ -286,17 +282,15 @@ export class SyncSession {
     try {
       this.roomId = await deriveRoomId(pin);
       this.cryptoKey = await deriveKeyFromPin(pin);
-      this.authProof = await computeAuthProof(this.cryptoKey, 'empanel-join');
       this.initSignaling();
 
       const sendJoin = () => {
-        if (this.status === 'joining' && this.authProof) {
+        if (this.status === 'joining') {
           this.sendSignalingMessage({
             type: 'PEER_JOIN',
             peerId: this.peerId,
             role: this.role || 'viewer',
             displayName: this.displayName,
-            proof: this.authProof,
           });
         }
       };
@@ -377,13 +371,12 @@ export class SyncSession {
               this.broadcastPeerList();
             }
           } else {
-            if ((this.status === 'joining' || this.status === 'reconnecting') && this.authProof) {
+            if (this.status === 'joining' || this.status === 'reconnecting') {
               this.sendSignalingMessage({
                 type: 'PEER_JOIN',
                 peerId: this.peerId,
                 role: this.role || 'viewer',
                 displayName: this.displayName,
-                proof: this.authProof,
               });
             }
           }
@@ -471,72 +464,68 @@ export class SyncSession {
   private async handleSignalingMessage(msg: SignalingMessage) {
     switch (msg.type) {
       case 'PEER_JOIN':
-        if (this.role === 'host' && this.cryptoKey && msg.peerId !== this.peerId) {
-          if (msg.proof) {
-            const isValid = await verifyAuthProof(this.cryptoKey, 'empanel-join', msg.proof);
-            if (isValid) {
-              const joiningPeerId = msg.peerId || `peer-${Date.now()}`;
-              const alreadyKnown = this.peers.has(joiningPeerId);
-              this.peers.set(joiningPeerId, {
-                id: joiningPeerId,
-                role: msg.role || 'second_chair',
-                displayName: msg.displayName,
-                joinedAt: this.peers.get(joiningPeerId)?.joinedAt || Date.now(),
-              });
-              const hasOpenP2P = Array.from(this.dataChannels.values()).some(dc => dc.readyState === 'open');
-              this.setStatus(hasOpenP2P ? 'connected_p2p' : 'connected_relay');
-              this.startHeartbeat();
-              this.sendSignalingMessage({ type: 'AUTH_SUCCESS', peerId: joiningPeerId, hostId: this.peerId });
-              this.broadcastPeerList();
-              this.events.onPeerJoined?.();
-
-              const existingPc = this.peerConnections.get(joiningPeerId);
-              if (!alreadyKnown || !existingPc || existingPc.connectionState === 'failed' || existingPc.connectionState === 'closed') {
-                await this.initWebRTC(true, joiningPeerId);
-              }
-            } else {
-              this.sendSignalingMessage({ type: 'AUTH_FAIL', peerId: msg.peerId, message: 'Incorrect PIN' });
-            }
-          } else {
-            this.currentAuthChallenge = createAuthChallenge();
-            this.sendSignalingMessage({
-              type: 'AUTH_CHALLENGE',
-              challenge: this.currentAuthChallenge,
-              targetPeerId: msg.peerId,
-            });
-          }
+        if (this.role === 'host' && this.cryptoKey && msg.peerId && msg.peerId !== this.peerId) {
+          // Issue a fresh one-time 256-bit challenge per joining peer (prevents static proof replay)
+          const challenge = createAuthChallenge();
+          this.pendingChallenges.set(msg.peerId, challenge);
+          this.sendSignalingMessage({
+            type: 'AUTH_CHALLENGE',
+            challenge,
+            targetPeerId: msg.peerId,
+            hostId: this.peerId,
+          });
         }
         break;
 
       case 'AUTH_CHALLENGE':
-        if (this.role !== 'host' && this.cryptoKey && (!msg.targetPeerId || msg.targetPeerId === this.peerId)) {
-          const proof = await computeAuthProof(this.cryptoKey, msg.challenge);
+        if (this.role !== 'host' && this.cryptoKey && msg.targetPeerId === this.peerId) {
+          this.hostPeerId = msg.hostId;
+          const proof = await computeAuthProof(this.cryptoKey, msg.challenge, this.peerId);
           this.sendSignalingMessage({
             type: 'AUTH_PROOF',
             proof,
             peerId: this.peerId,
+            role: this.role || 'second_chair',
             displayName: this.displayName,
           });
         }
         break;
 
       case 'AUTH_PROOF':
-        if (this.role === 'host' && this.cryptoKey && this.currentAuthChallenge) {
-          const isValid = await verifyAuthProof(this.cryptoKey, this.currentAuthChallenge, msg.proof);
+        if (this.role === 'host' && this.cryptoKey && msg.peerId) {
+          const expectedChallenge = this.pendingChallenges.get(msg.peerId);
+          if (!expectedChallenge) break;
+          // Consume one-time nonce immediately to prevent replay
+          this.pendingChallenges.delete(msg.peerId);
+
+          const isValid = await verifyAuthProof(
+            this.cryptoKey,
+            expectedChallenge,
+            msg.proof,
+            msg.peerId
+          );
           if (isValid) {
-            const joiningPeerId = msg.peerId || `peer-${Date.now()}`;
+            const joiningPeerId = msg.peerId;
+            const alreadyKnown = this.peers.has(joiningPeerId);
             this.peers.set(joiningPeerId, {
               id: joiningPeerId,
-              role: 'second_chair',
+              role: (msg.role as any) || 'second_chair',
               displayName: msg.displayName,
-              joinedAt: Date.now(),
+              joinedAt: this.peers.get(joiningPeerId)?.joinedAt || Date.now(),
             });
+            const hasOpenP2P = Array.from(this.dataChannels.values()).some(dc => dc.readyState === 'open');
+            this.setStatus(hasOpenP2P ? 'connected_p2p' : 'connected_relay');
+            this.startHeartbeat();
             this.sendSignalingMessage({ type: 'AUTH_SUCCESS', peerId: joiningPeerId, hostId: this.peerId });
             this.broadcastPeerList();
             this.events.onPeerJoined?.();
-            await this.initWebRTC(true, joiningPeerId);
+
+            const existingPc = this.peerConnections.get(joiningPeerId);
+            if (!alreadyKnown || !existingPc || existingPc.connectionState === 'failed' || existingPc.connectionState === 'closed') {
+              await this.initWebRTC(true, joiningPeerId);
+            }
           } else {
-            this.sendSignalingMessage({ type: 'AUTH_FAIL', peerId: msg.peerId, message: 'Incorrect PIN' });
+            this.sendSignalingMessage({ type: 'AUTH_FAIL', peerId: msg.peerId, message: 'Incorrect session code' });
           }
         }
         break;
@@ -1029,8 +1018,7 @@ export class SyncSession {
     this.pin = null;
     this.roomId = null;
     this.cryptoKey = null;
-    this.authProof = null;
-    this.currentAuthChallenge = null;
+    this.pendingChallenges.clear();
     this.hostPeerId = null;
     this.seenMutationIds.clear();
     this.status = 'idle';

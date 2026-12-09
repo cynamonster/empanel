@@ -1,6 +1,5 @@
-// Cloudflare Worker E2EE WebSocket Relay with Zero-Knowledge Room Routing
-// Deployed to Cloudflare Workers to coordinate real-time E2EE pairing.
-// ZERO plaintext data touches this worker; all payloads are opaque AES-256-GCM ciphertext.
+// Cloudflare Worker Zero-Knowledge E2EE WebSocket Relay
+// Routes opaque AES-256-GCM frames by 4-char room prefix hash with peer caps & rate limiting.
 
 export interface Env {
   RELAY_ROOMS?: {
@@ -18,28 +17,52 @@ const CORS_HEADERS = {
   'Access-Control-Allow-Headers': '*',
 };
 
-/**
- * Globally-unique room coordinator using Cloudflare Durable Objects.
- * Guarantees all participants for a room connect to the exact same instance worldwide.
- */
+const MAX_PEERS_PER_ROOM = 12;
+const MAX_PAYLOAD_BYTES = 512 * 1024; // 512 KB cap per frame
+const RATE_WINDOW_MS = 10_000;
+const MAX_MSGS_PER_WINDOW = 120;
+
+interface RateBucket {
+  windowStart: number;
+  count: number;
+}
+
 export class RelayRoom {
   ctx: any;
   env: Env;
   peerMap = new Map<WebSocket, string>();
+  rateMap = new Map<WebSocket, RateBucket>();
 
   constructor(ctx: any, env: Env) {
     this.ctx = ctx;
     this.env = env;
   }
 
+  private checkRate(ws: WebSocket): boolean {
+    const now = Date.now();
+    const bucket = this.rateMap.get(ws);
+    if (!bucket || now - bucket.windowStart > RATE_WINDOW_MS) {
+      this.rateMap.set(ws, { windowStart: now, count: 1 });
+      return true;
+    }
+    bucket.count++;
+    return bucket.count <= MAX_MSGS_PER_WINDOW;
+  }
+
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     const peerId = url.searchParams.get('peer') || '';
 
+    const activeSockets = this.ctx?.getWebSockets
+      ? this.ctx.getWebSockets()
+      : Array.from(this.peerMap.keys());
+    if (activeSockets.length >= MAX_PEERS_PER_ROOM) {
+      return new Response('Room capacity reached', { status: 429, headers: CORS_HEADERS });
+    }
+
     const webSocketPair = new WebSocketPair();
     const [client, server] = Object.values(webSocketPair);
 
-    // Accept using Hibernation API if available, or standard accept
     if (this.ctx && typeof this.ctx.acceptWebSocket === 'function') {
       if (peerId) {
         this.ctx.acceptWebSocket(server, [peerId]);
@@ -61,6 +84,16 @@ export class RelayRoom {
   }
 
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
+    const byteLen = typeof message === 'string' ? message.length : message.byteLength;
+    if (byteLen > MAX_PAYLOAD_BYTES) {
+      try { ws.close(1009, 'Payload too large'); } catch {}
+      return;
+    }
+    if (!this.checkRate(ws)) {
+      try { ws.close(1008, 'Rate limit exceeded'); } catch {}
+      return;
+    }
+
     const raw = typeof message === 'string' ? message : new TextDecoder().decode(message);
     const sockets = this.ctx?.getWebSockets ? this.ctx.getWebSockets() : Array.from(this.peerMap.keys());
     for (const socket of sockets) {
@@ -70,15 +103,16 @@ export class RelayRoom {
     }
   }
 
-  async webSocketClose(ws: WebSocket, code: number, reason: string, wasClean: boolean): Promise<void> {
+  async webSocketClose(ws: WebSocket): Promise<void> {
     let peerId = this.peerMap.get(ws) || '';
     if (!peerId && this.ctx?.getTags) {
       try {
         const tags = this.ctx.getTags(ws);
         if (tags && tags.length > 0) peerId = tags[0];
-      } catch (e) {}
+      } catch {}
     }
     this.peerMap.delete(ws);
+    this.rateMap.delete(ws);
 
     const sockets = this.ctx?.getWebSockets ? this.ctx.getWebSockets() : Array.from(this.peerMap.keys());
     for (const socket of sockets) {
@@ -88,24 +122,20 @@ export class RelayRoom {
     }
   }
 
-  async webSocketError(ws: WebSocket, error: unknown): Promise<void> {
+  async webSocketError(ws: WebSocket): Promise<void> {
+    this.rateMap.delete(ws);
     try {
       ws.close(1011, 'Relay error');
-    } catch (e) {}
+    } catch {}
   }
 }
 
-// Global in-memory fallback for local environments without DO bindings
 const fallbackRooms = new Map<string, Map<WebSocket, string>>();
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
-    // 1. Permissive CORS preflight handler
     if (request.method === 'OPTIONS') {
-      return new Response(null, {
-        status: 204,
-        headers: CORS_HEADERS,
-      });
+      return new Response(null, { status: 204, headers: CORS_HEADERS });
     }
 
     const url = new URL(request.url);
@@ -113,53 +143,55 @@ export default {
     if (url.pathname === '/api/relay') {
       const upgradeHeader = request.headers.get('Upgrade');
       if (!upgradeHeader || upgradeHeader.toLowerCase() !== 'websocket') {
-        return new Response('Expected WebSocket Upgrade', {
-          status: 426,
-          headers: CORS_HEADERS,
-        });
+        return new Response('Expected WebSocket Upgrade', { status: 426, headers: CORS_HEADERS });
       }
 
       const roomId = url.searchParams.get('room');
       const peerId = url.searchParams.get('peer') || '';
-      if (!roomId || roomId.length < 8) {
-        return new Response('Invalid room identifier', {
-          status: 400,
-          headers: CORS_HEADERS,
-        });
+      if (!roomId || !/^[a-f0-9]{32}$/.test(roomId)) {
+        return new Response('Invalid room identifier', { status: 400, headers: CORS_HEADERS });
       }
 
-      // 1. Primary: Route to globally unique Durable Object instance
       if (env.RELAY_ROOMS) {
         const id = env.RELAY_ROOMS.idFromName(roomId);
         const roomObj = env.RELAY_ROOMS.get(id);
         return roomObj.fetch(request);
       }
 
-      // 2. Fallback: single-isolate in-memory routing
-      const webSocketPair = new WebSocketPair();
-      const [client, server] = Object.values(webSocketPair);
-
-      server.accept();
-
       if (!fallbackRooms.has(roomId)) {
         fallbackRooms.set(roomId, new Map());
       }
       const room = fallbackRooms.get(roomId)!;
+      if (room.size >= MAX_PEERS_PER_ROOM) {
+        return new Response('Room capacity reached', { status: 429, headers: CORS_HEADERS });
+      }
+
+      const webSocketPair = new WebSocketPair();
+      const [client, server] = Object.values(webSocketPair);
+      server.accept();
       room.set(server, peerId);
 
+      let windowStart = Date.now();
+      let msgCount = 0;
+
       server.addEventListener('message', (event) => {
-        try {
-          const raw = typeof event.data === 'string' ? event.data : new TextDecoder().decode(event.data);
-          for (const [peer] of room) {
-            if (peer !== server && peer.readyState === WebSocket.OPEN) {
-              peer.send(raw);
-            }
-          }
-        } catch (e) {
-          for (const [peer] of room) {
-            if (peer !== server && peer.readyState === WebSocket.OPEN) {
-              peer.send(event.data);
-            }
+        const now = Date.now();
+        if (now - windowStart > RATE_WINDOW_MS) {
+          windowStart = now;
+          msgCount = 0;
+        }
+        if (++msgCount > MAX_MSGS_PER_WINDOW) {
+          try { server.close(1008, 'Rate limit exceeded'); } catch {}
+          return;
+        }
+        const raw = typeof event.data === 'string' ? event.data : new TextDecoder().decode(event.data);
+        if (raw.length > MAX_PAYLOAD_BYTES) {
+          try { server.close(1009, 'Payload too large'); } catch {}
+          return;
+        }
+        for (const [peer] of room) {
+          if (peer !== server && peer.readyState === WebSocket.OPEN) {
+            peer.send(raw);
           }
         }
       });
@@ -188,9 +220,6 @@ export default {
       return env.ASSETS.fetch(request);
     }
 
-    return new Response('Empanel E2EE Relay Online', {
-      status: 200,
-      headers: CORS_HEADERS,
-    });
+    return new Response('Empanel E2EE Relay Online', { status: 200, headers: CORS_HEADERS });
   },
 };
