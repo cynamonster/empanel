@@ -80,24 +80,39 @@ export async function clearSavedViewerPin(): Promise<void> {
   } catch (e) {}
 }
 
-export async function createDefaultCase(type: 'civil' | 'criminal' = 'criminal'): Promise<Case> {
+export interface NewCaseOptions {
+  name?: string;
+  ourSide?: 'plaintiff_prosecution' | 'defense';
+  boxSize?: number;
+  alternateCount?: number;
+  plaintiffStrikesAllowed?: number;
+  defenseStrikesAllowed?: number;
+  alternateStrikesAllowed?: number;
+  autoFillPanel?: boolean;
+}
+
+export async function createDefaultCase(
+  type: 'civil' | 'criminal' = 'criminal',
+  options: NewCaseOptions = {}
+): Promise<Case> {
   const isCriminal = type === 'criminal';
+  const defaultStrikes = isCriminal ? 6 : 3;
   const newCase: Case = {
     id: `case-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
-    name: isCriminal ? 'New Criminal Trial' : 'New Civil Trial',
+    name: options.name?.trim() || (isCriminal ? 'New Criminal Trial' : 'New Civil Trial'),
     caseType: type,
-    ourSide: 'plaintiff_prosecution',
-    plaintiffStrikesAllowed: 3,
-    defenseStrikesAllowed: 3,
-    alternateStrikesAllowed: 1,
+    ourSide: options.ourSide || (isCriminal ? 'defense' : 'plaintiff_prosecution'),
+    plaintiffStrikesAllowed: options.plaintiffStrikesAllowed ?? defaultStrikes,
+    defenseStrikesAllowed: options.defenseStrikesAllowed ?? defaultStrikes,
+    alternateStrikesAllowed: options.alternateStrikesAllowed ?? 1,
     layoutMode: 'box',
-    boxSize: isCriminal ? 6 : 12,
-    alternateCount: isCriminal ? 1 : 2,
+    boxSize: options.boxSize ?? 12,
+    alternateCount: options.alternateCount ?? 2,
     gridRows: 4,
     gridCols: 8,
     galleryGutters: '1',
     galleryOrigin: 'bottom-left',
-    autoFillPanel: true,
+    autoFillPanel: options.autoFillPanel ?? true,
     createdAt: Date.now(),
     updatedAt: Date.now(),
   };

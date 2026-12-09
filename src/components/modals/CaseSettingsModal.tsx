@@ -1,6 +1,15 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useCase } from '../../context/CaseContext';
-import { Settings, Trash2, Check, FileSpreadsheet, FileJson } from 'lucide-react';
+import {
+  Settings,
+  Trash2,
+  Check,
+  FileSpreadsheet,
+  FileJson,
+  Upload,
+  Printer,
+  AlertCircle,
+} from 'lucide-react';
 import { exportJurorsToCSV, exportCaseBackupJSON } from '../../utils/exportUtils';
 
 interface CaseSettingsModalProps {
@@ -13,6 +22,7 @@ export const CaseSettingsModal: React.FC<CaseSettingsModalProps> = ({ isOpen, on
     activeCase,
     updateActiveCase,
     deleteCase,
+    restoreFromBackup,
     jurors,
     questions,
     causeChallenges,
@@ -27,6 +37,7 @@ export const CaseSettingsModal: React.FC<CaseSettingsModalProps> = ({ isOpen, on
   const [ourSide, setOurSide] = useState(activeCase?.ourSide || 'defense');
   const [plaintiffStrikes, setPlaintiffStrikes] = useState(activeCase?.plaintiffStrikesAllowed ?? 3);
   const [defenseStrikes, setDefenseStrikes] = useState(activeCase?.defenseStrikesAllowed ?? 3);
+  const [alternateStrikes, setAlternateStrikes] = useState(activeCase?.alternateStrikesAllowed ?? 1);
   const [boxSize, setBoxSize] = useState(activeCase?.boxSize ?? 6);
   const [alternateCount, setAlternateCount] = useState(activeCase?.alternateCount ?? 1);
   const [gridCols, setGridCols] = useState(activeCase?.gridCols ?? 8);
@@ -34,6 +45,8 @@ export const CaseSettingsModal: React.FC<CaseSettingsModalProps> = ({ isOpen, on
   const [galleryOrigin, setGalleryOrigin] = useState<'bottom-left' | 'top-left' | 'top-right'>(
     activeCase?.galleryOrigin || 'bottom-left'
   );
+  const [restoreFeedback, setRestoreFeedback] = useState<{ type: 'ok' | 'err'; msg: string } | null>(null);
+  const restoreInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (isOpen && activeCase) {
@@ -45,11 +58,13 @@ export const CaseSettingsModal: React.FC<CaseSettingsModalProps> = ({ isOpen, on
       setOurSide(activeCase.ourSide);
       setPlaintiffStrikes(activeCase.plaintiffStrikesAllowed);
       setDefenseStrikes(activeCase.defenseStrikesAllowed);
+      setAlternateStrikes(activeCase.alternateStrikesAllowed ?? 1);
       setBoxSize(activeCase.boxSize);
       setAlternateCount(activeCase.alternateCount);
       setGridCols(activeCase.gridCols);
       setGalleryGutters(activeCase.galleryGutters || '1');
       setGalleryOrigin(activeCase.galleryOrigin || 'bottom-left');
+      setRestoreFeedback(null);
     }
   }, [isOpen, activeCase?.id]);
 
@@ -60,12 +75,39 @@ export const CaseSettingsModal: React.FC<CaseSettingsModalProps> = ({ isOpen, on
     if (type === 'civil') {
       setPlaintiffStrikes(3);
       setDefenseStrikes(3);
+      setAlternateStrikes(1);
       setOurSide('plaintiff_prosecution');
     } else {
       setPlaintiffStrikes(6);
       setDefenseStrikes(6);
+      setAlternateStrikes(1);
       setOurSide('defense');
     }
+  };
+
+  const handleRestoreFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setRestoreFeedback(null);
+    const reader = new FileReader();
+    reader.onload = async (ev) => {
+      try {
+        const parsed = JSON.parse(String(ev.target?.result || ''));
+        await restoreFromBackup(parsed);
+        setRestoreFeedback({
+          type: 'ok',
+          msg: `Restored "${parsed?.caseData?.name || 'case'}" (${parsed?.jurors?.length || 0} jurors).`,
+        });
+      } catch (err: any) {
+        setRestoreFeedback({
+          type: 'err',
+          msg: err?.message || 'Failed to parse JSON backup file.',
+        });
+      } finally {
+        if (restoreInputRef.current) restoreInputRef.current.value = '';
+      }
+    };
+    reader.readAsText(file);
   };
 
   const handleSave = async (e: React.FormEvent) => {
@@ -79,6 +121,7 @@ export const CaseSettingsModal: React.FC<CaseSettingsModalProps> = ({ isOpen, on
       ourSide,
       plaintiffStrikesAllowed: plaintiffStrikes,
       defenseStrikesAllowed: defenseStrikes,
+      alternateStrikesAllowed: alternateStrikes,
       boxSize,
       alternateCount,
       gridCols,
@@ -95,10 +138,9 @@ export const CaseSettingsModal: React.FC<CaseSettingsModalProps> = ({ isOpen, on
     >
       <form
         onSubmit={handleSave}
-        className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-lg p-6 shadow-2xl space-y-4 max-h-[85vh] overflow-y-auto"
+        className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-lg p-6 shadow-2xl space-y-4 max-h-[88vh] overflow-y-auto"
         onClick={e => e.stopPropagation()}
       >
-        {/* Header */}
         <div className="flex items-center justify-between pb-3 border-b border-slate-800">
           <div className="flex items-center space-x-2">
             <Settings className="w-5 h-5 text-indigo-400" />
@@ -167,6 +209,19 @@ export const CaseSettingsModal: React.FC<CaseSettingsModalProps> = ({ isOpen, on
               />
             </div>
             <div>
+              <label className="text-xs text-slate-400 block mb-1">Court / Venue</label>
+              <input
+                type="text"
+                placeholder="e.g. 147th District Court"
+                value={court}
+                onChange={e => setCourt(e.target.value)}
+                className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-100 outline-none"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2">
+            <div>
               <label className="text-xs text-slate-400 block mb-1">Presiding Judge</label>
               <input
                 type="text"
@@ -176,18 +231,19 @@ export const CaseSettingsModal: React.FC<CaseSettingsModalProps> = ({ isOpen, on
                 className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-100 outline-none"
               />
             </div>
-          </div>
-
-          <div>
-            <label className="text-xs text-slate-400 block mb-1">Representing</label>
-            <select
-              value={ourSide}
-              onChange={e => setOurSide(e.target.value as any)}
-              className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-100 outline-none"
-            >
-              <option value="plaintiff_prosecution">Plaintiff / Prosecution</option>
-              <option value="defense">Defense</option>
-            </select>
+            <div>
+              <label className="text-xs text-slate-400 block mb-1">Representing</label>
+              <select
+                value={ourSide}
+                onChange={e => setOurSide(e.target.value as any)}
+                className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-100 outline-none"
+              >
+                <option value="plaintiff_prosecution">
+                  {caseType === 'criminal' ? 'Prosecution' : 'Plaintiff'}
+                </option>
+                <option value="defense">Defense</option>
+              </select>
+            </div>
           </div>
         </div>
 
@@ -196,9 +252,11 @@ export const CaseSettingsModal: React.FC<CaseSettingsModalProps> = ({ isOpen, on
           <label className="text-[11px] font-bold uppercase tracking-wider text-slate-400 block">
             Peremptory Strike Allowances
           </label>
-          <div className="grid grid-cols-2 gap-2">
+          <div className="grid grid-cols-3 gap-2">
             <div>
-              <span className="text-[10px] text-slate-400 block mb-1">Plaintiff / Prosecution Strikes</span>
+              <span className="text-[10px] text-slate-400 block mb-1">
+                {caseType === 'criminal' ? 'Prosecution' : 'Plaintiff'} Strikes
+              </span>
               <input
                 type="number"
                 min={1}
@@ -216,6 +274,17 @@ export const CaseSettingsModal: React.FC<CaseSettingsModalProps> = ({ isOpen, on
                 max={30}
                 value={defenseStrikes}
                 onChange={e => setDefenseStrikes(parseInt(e.target.value, 10) || 1)}
+                className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-100 outline-none font-mono"
+              />
+            </div>
+            <div>
+              <span className="text-[10px] text-purple-300 block mb-1">Alt Strikes / Side</span>
+              <input
+                type="number"
+                min={0}
+                max={10}
+                value={alternateStrikes}
+                onChange={e => setAlternateStrikes(Math.max(0, parseInt(e.target.value, 10) || 0))}
                 className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-100 outline-none font-mono"
               />
             </div>
@@ -308,41 +377,83 @@ export const CaseSettingsModal: React.FC<CaseSettingsModalProps> = ({ isOpen, on
           </div>
         </div>
 
-        {/* Export & Data Backup */}
+        {/* Export, Print & Data Backup / Restore */}
         <div className="p-3 bg-slate-950/60 rounded-xl border border-slate-800 space-y-2.5">
           <label className="text-[11px] font-bold uppercase tracking-wider text-slate-400 block">
-            Export & Data Backup
+            Reports, Export & JSON Backup / Restore
           </label>
           <div className="grid grid-cols-2 gap-2">
             <button
               type="button"
               onClick={() => {
-                if (activeCase) exportJurorsToCSV(jurors, activeCase.name);
+                exportJurorsToCSV(jurors, activeCase.name, questions);
               }}
               className="flex items-center justify-center space-x-2 px-3 py-2 bg-slate-900 hover:bg-slate-800 border border-slate-700 hover:border-slate-600 rounded-xl text-xs font-medium text-slate-200 transition-colors"
             >
               <FileSpreadsheet className="w-4 h-4 text-emerald-400 flex-shrink-0" />
-              <span>Export Jurors as CSV</span>
+              <span>Export Full CSV</span>
             </button>
+
             <button
               type="button"
               onClick={() => {
-                if (activeCase) {
-                  exportCaseBackupJSON(
-                    activeCase,
-                    jurors,
-                    questions,
-                    causeChallenges,
-                    peremptoryStrikes
-                  );
-                }
+                onClose();
+                setTimeout(() => window.print(), 120);
+              }}
+              className="flex items-center justify-center space-x-2 px-3 py-2 bg-slate-900 hover:bg-slate-800 border border-slate-700 hover:border-slate-600 rounded-xl text-xs font-medium text-slate-200 transition-colors"
+            >
+              <Printer className="w-4 h-4 text-amber-400 flex-shrink-0" />
+              <span>Print Strike Sheet</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                exportCaseBackupJSON(
+                  activeCase,
+                  jurors,
+                  questions,
+                  causeChallenges,
+                  peremptoryStrikes
+                );
               }}
               className="flex items-center justify-center space-x-2 px-3 py-2 bg-slate-900 hover:bg-slate-800 border border-slate-700 hover:border-slate-600 rounded-xl text-xs font-medium text-slate-200 transition-colors"
             >
               <FileJson className="w-4 h-4 text-indigo-400 flex-shrink-0" />
-              <span>Download Full JSON Backup</span>
+              <span>Download JSON Backup</span>
             </button>
+
+            <div>
+              <input
+                ref={restoreInputRef}
+                type="file"
+                accept=".json,application/json"
+                onChange={handleRestoreFile}
+                className="hidden"
+              />
+              <button
+                type="button"
+                onClick={() => restoreInputRef.current?.click()}
+                className="w-full flex items-center justify-center space-x-2 px-3 py-2 bg-slate-900 hover:bg-slate-800 border border-slate-700 hover:border-indigo-500/60 rounded-xl text-xs font-medium text-indigo-300 transition-colors"
+              >
+                <Upload className="w-4 h-4 text-indigo-400 flex-shrink-0" />
+                <span>Restore JSON Backup</span>
+              </button>
+            </div>
           </div>
+
+          {restoreFeedback && (
+            <div
+              className={`p-2 rounded-lg border text-xs flex items-center space-x-2 ${
+                restoreFeedback.type === 'ok'
+                  ? 'bg-emerald-950/50 border-emerald-700/60 text-emerald-300'
+                  : 'bg-rose-950/50 border-rose-700/60 text-rose-300'
+              }`}
+            >
+              <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+              <span>{restoreFeedback.msg}</span>
+            </div>
+          )}
         </div>
 
         {/* Delete Case Option */}

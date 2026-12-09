@@ -14,6 +14,7 @@ import { PodiumView } from './components/podium/PodiumView';
 import { WhisperInputBar } from './components/podium/WhisperInputBar';
 import { LandingPage } from './components/landing/LandingPage';
 import { OnboardingWizard } from './components/onboarding/OnboardingWizard';
+import { CourtroomPrintSheet } from './components/print/CourtroomPrintSheet';
 import { normalizePin, isValidPin } from './sync/crypto';
 import { MessageSquare } from 'lucide-react';
 
@@ -144,6 +145,9 @@ const CourtroomWorkspace: React.FC<CourtroomWorkspaceProps> = ({ onReturnToLandi
           />
         </div>
       )}
+
+      {/* Printable Courtroom Seating Chart, Strike Sheet & Batson Summary */}
+      <CourtroomPrintSheet />
 
       {/* Shared Session Modals (kept mounted across Table <-> Podium transitions) */}
       <PairSessionModal

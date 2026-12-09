@@ -35,12 +35,60 @@ export function parseJurorAgeAndBirthYear(raw: string | number | undefined): { a
   const str = String(raw).trim();
   if (!str) return {};
 
+  const now = new Date();
+  const currentYear = now.getFullYear();
+
+  // 1. Check full date strings first (e.g. "04/15/1980", "4-15-80", "1980-04-15", "1980/04/15")
+  const isoMatch = str.match(/^(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})$/);
+  if (isoMatch) {
+    const year = parseInt(isoMatch[1], 10);
+    const month = parseInt(isoMatch[2], 10);
+    const day = parseInt(isoMatch[3], 10);
+    if (year >= 1900 && year <= currentYear) {
+      let age = currentYear - year;
+      if (
+        month >= 1 &&
+        month <= 12 &&
+        (now.getMonth() + 1 < month || (now.getMonth() + 1 === month && now.getDate() < day))
+      ) {
+        age--;
+      }
+      return {
+        birthYear: String(year),
+        age: age >= 0 && age <= 125 ? String(age) : undefined,
+      };
+    }
+  }
+
+  const usDateMatch = str.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})$/);
+  if (usDateMatch) {
+    const month = parseInt(usDateMatch[1], 10);
+    const day = parseInt(usDateMatch[2], 10);
+    let year = parseInt(usDateMatch[3], 10);
+    if (year < 100) {
+      const twoDigitCurrent = currentYear % 100;
+      year = year <= twoDigitCurrent ? 2000 + year : 1900 + year;
+    }
+    if (year >= 1900 && year <= currentYear) {
+      let age = currentYear - year;
+      if (
+        month >= 1 &&
+        month <= 12 &&
+        (now.getMonth() + 1 < month || (now.getMonth() + 1 === month && now.getDate() < day))
+      ) {
+        age--;
+      }
+      return {
+        birthYear: String(year),
+        age: age >= 0 && age <= 125 ? String(age) : undefined,
+      };
+    }
+  }
+
   const num = parseInt(str.replace(/[^0-9]/g, ''), 10);
   if (isNaN(num)) return { age: str };
 
-  const currentYear = new Date().getFullYear();
-
-  // 4-digit birth year (e.g. 1975)
+  // 2. 4-digit birth year (e.g. 1975)
   if (num >= 1900 && num <= currentYear) {
     const calcAge = currentYear - num;
     return {
@@ -49,17 +97,17 @@ export function parseJurorAgeAndBirthYear(raw: string | number | undefined): { a
     };
   }
 
-  // Direct age (e.g. 18 to 110)
-  if (num > 0 && num <= 110) {
+  // 3. Direct age (e.g. 18 to 110)
+  if (num >= 18 && num <= 110 && !/^'\d{2}$/.test(str)) {
     return {
       age: String(num),
       birthYear: String(currentYear - num),
     };
   }
 
-  // 2-digit year (e.g. 85 -> 1985)
+  // 4. 2-digit year (e.g. '85 or 05 -> 2005)
   const calcAge = calculateAgeFromBirthYear(num);
-  if (calcAge !== undefined) {
+  if (calcAge !== undefined && num < 100) {
     const twoDigitCurrent = currentYear % 100;
     const fullYear = num <= twoDigitCurrent ? 2000 + num : 1900 + num;
     return {

@@ -1,17 +1,17 @@
 /**
- * Minimal zero-dependency QR Code Matrix & SVG Generator
- * Supports ISO/IEC 18004 QR Code Version 1-10 with Byte Mode & Error Correction Level L/M.
+ * Zero-dependency ISO/IEC 18004 QR Code Matrix & SVG Generator
+ * Supports Versions 1–10 (Error Correction Level L, Byte Mode, up to 271 bytes)
+ * including multi-block Reed-Solomon interleaving and full alignment grids.
  */
 
-// GF(256) tables for Reed-Solomon Error Correction
 const EXP = new Uint8Array(512);
 const LOG = new Uint8Array(256);
-let x = 1;
+let gfVal = 1;
 for (let i = 0; i < 255; i++) {
-  EXP[i] = x;
-  EXP[i + 255] = x;
-  LOG[x] = i;
-  x = (x << 1) ^ (x >= 128 ? 0x11d : 0);
+  EXP[i] = gfVal;
+  EXP[i + 255] = gfVal;
+  LOG[gfVal] = i;
+  gfVal = (gfVal << 1) ^ (gfVal >= 128 ? 0x11d : 0);
 }
 
 function gfMul(a: number, b: number): number {
@@ -47,37 +47,66 @@ function rsCompute(data: Uint8Array, ecCount: number): Uint8Array {
   return res;
 }
 
-// Version table: [version, totalBytes, dataBytesL, ecCountL]
-const VERSION_TABLE = [
-  [1, 26, 19, 7],
-  [2, 44, 34, 10],
-  [3, 70, 55, 15],
-  [4, 100, 80, 20],
-  [5, 134, 108, 26],
-  [6, 172, 136, 36],
+// ISO/IEC 18004 Level-L block specifications for Versions 1–10:
+// [version, totalDataBytes, ecBytesPerBlock, group1Blocks, group1DataBytes, group2Blocks, group2DataBytes]
+const VERSION_SPECS: [number, number, number, number, number, number, number][] = [
+  [1, 19, 7, 1, 19, 0, 0],
+  [2, 34, 10, 1, 34, 0, 0],
+  [3, 55, 15, 1, 55, 0, 0],
+  [4, 80, 20, 1, 80, 0, 0],
+  [5, 108, 26, 1, 108, 0, 0],
+  [6, 136, 18, 2, 68, 0, 0],
+  [7, 156, 20, 2, 78, 0, 0],
+  [8, 194, 24, 2, 97, 0, 0],
+  [9, 232, 30, 2, 116, 0, 0],
+  [10, 274, 18, 2, 68, 2, 69],
 ];
+
+const ALIGNMENT_POSITIONS: Record<number, number[]> = {
+  1: [],
+  2: [6, 18],
+  3: [6, 22],
+  4: [6, 26],
+  5: [6, 30],
+  6: [6, 34],
+  7: [6, 22, 38],
+  8: [6, 24, 42],
+  9: [6, 26, 46],
+  10: [6, 28, 50],
+};
+
+// Version information bitstrings for versions >= 7 (ISO/IEC 18004 Annex D)
+const VERSION_INFO_BITS: Record<number, number> = {
+  7: 0x07c94,
+  8: 0x085bc,
+  9: 0x09a99,
+  10: 0x0a4d3,
+};
 
 export function generateQrMatrix(text: string): boolean[][] {
   const textBytes = new TextEncoder().encode(text);
   const dataLen = textBytes.length;
 
-  let chosenVersion = 1;
-  let totalBytes = 26;
-  let dataCapacity = 19;
-  let ecBytes = 7;
-
-  for (const [v, total, cap, ec] of VERSION_TABLE) {
-    // 4 bits mode + 8 bits length indicator + data
-    if (dataLen + 3 <= cap) {
-      chosenVersion = v;
-      totalBytes = total;
-      dataCapacity = cap;
-      ecBytes = ec;
+  let spec = VERSION_SPECS[VERSION_SPECS.length - 1];
+  let matched = false;
+  for (const candidate of VERSION_SPECS) {
+    const v = candidate[0];
+    const cap = candidate[1];
+    const countBits = v <= 9 ? 8 : 16;
+    const overheadBytes = Math.ceil((4 + countBits) / 8);
+    if (dataLen + overheadBytes <= cap) {
+      spec = candidate;
+      matched = true;
       break;
     }
   }
+  if (!matched) {
+    throw new Error(`QR payload exceeds Version 10-L capacity (${dataLen} bytes)`);
+  }
 
-  // Bitstream creation
+  const [chosenVersion, dataCapacity, ecPerBlock, g1Blocks, g1DataLen, g2Blocks, g2DataLen] = spec;
+  const charCountBits = chosenVersion <= 9 ? 8 : 16;
+
   const bits: number[] = [];
   const pushBits = (val: number, len: number) => {
     for (let i = len - 1; i >= 0; i--) {
@@ -85,28 +114,19 @@ export function generateQrMatrix(text: string): boolean[][] {
     }
   };
 
-  // 1. Mode indicator: Byte mode = 0100
+  // Byte mode = 0100
   pushBits(0b0100, 4);
-
-  // 2. Character count indicator (8 bits for versions 1-9)
-  pushBits(dataLen, 8);
-
-  // 3. Data bytes
+  pushBits(dataLen, charCountBits);
   for (let i = 0; i < dataLen; i++) {
     pushBits(textBytes[i], 8);
   }
 
-  // 4. Terminator (up to 4 zeros)
   const remainingBits = dataCapacity * 8 - bits.length;
-  const termLen = Math.min(4, Math.max(0, remainingBits));
-  pushBits(0, termLen);
-
-  // 5. Pad to 8-bit boundary
+  pushBits(0, Math.min(4, Math.max(0, remainingBits)));
   while (bits.length % 8 !== 0) {
     bits.push(0);
   }
 
-  // 6. Pad bytes 0xEC, 0x11
   const padBytes = [0xec, 0x11];
   let padIdx = 0;
   while (bits.length < dataCapacity * 8) {
@@ -114,7 +134,6 @@ export function generateQrMatrix(text: string): boolean[][] {
     padIdx++;
   }
 
-  // Convert bits to data bytes
   const dataCodewords = new Uint8Array(dataCapacity);
   for (let i = 0; i < dataCapacity; i++) {
     let byteVal = 0;
@@ -124,15 +143,37 @@ export function generateQrMatrix(text: string): boolean[][] {
     dataCodewords[i] = byteVal;
   }
 
-  // Error correction codewords
-  const ecCodewords = rsCompute(dataCodewords, ecBytes);
+  // Split into RS blocks and interleave per ISO/IEC 18004
+  const dataBlocks: Uint8Array[] = [];
+  const ecBlocks: Uint8Array[] = [];
+  let offset = 0;
+  for (let b = 0; b < g1Blocks; b++) {
+    const block = dataCodewords.subarray(offset, offset + g1DataLen);
+    offset += g1DataLen;
+    dataBlocks.push(block);
+    ecBlocks.push(rsCompute(block, ecPerBlock));
+  }
+  for (let b = 0; b < g2Blocks; b++) {
+    const block = dataCodewords.subarray(offset, offset + g2DataLen);
+    offset += g2DataLen;
+    dataBlocks.push(block);
+    ecBlocks.push(rsCompute(block, ecPerBlock));
+  }
 
-  // Final codeword stream: data + EC
-  const allCodewords = new Uint8Array(totalBytes);
-  allCodewords.set(dataCodewords, 0);
-  allCodewords.set(ecCodewords, dataCapacity);
+  const interleaved: number[] = [];
+  const maxDataBlockLen = Math.max(g1DataLen, g2DataLen);
+  for (let i = 0; i < maxDataBlockLen; i++) {
+    for (const block of dataBlocks) {
+      if (i < block.length) interleaved.push(block[i]);
+    }
+  }
+  for (let i = 0; i < ecPerBlock; i++) {
+    for (const ec of ecBlocks) {
+      interleaved.push(ec[i]);
+    }
+  }
+  const allCodewords = new Uint8Array(interleaved);
 
-  // Matrix setup
   const size = 17 + 4 * chosenVersion;
   const matrix: (boolean | null)[][] = Array.from({ length: size }, () => Array(size).fill(null));
   const isFunction: boolean[][] = Array.from({ length: size }, () => Array(size).fill(false));
@@ -144,7 +185,6 @@ export function generateQrMatrix(text: string): boolean[][] {
     }
   };
 
-  // Finder pattern helper
   const drawFinder = (r: number, c: number) => {
     for (let dr = -1; dr <= 7; dr++) {
       for (let dc = -1; dc <= 7; dc++) {
@@ -152,13 +192,11 @@ export function generateQrMatrix(text: string): boolean[][] {
         const col = c + dc;
         if (row < 0 || row >= size || col < 0 || col >= size) continue;
         if (dr >= 0 && dr <= 6 && dc >= 0 && dc <= 6) {
-          if (dr === 0 || dr === 6 || dc === 0 || dc === 6 || (dr >= 2 && dr <= 4 && dc >= 2 && dc <= 4)) {
-            setModule(row, col, true);
-          } else {
-            setModule(row, col, false);
-          }
+          const isBorder = dr === 0 || dr === 6 || dc === 0 || dc === 6;
+          const isCenter = dr >= 2 && dr <= 4 && dc >= 2 && dc <= 4;
+          setModule(row, col, isBorder || isCenter);
         } else {
-          setModule(row, col, false); // Separator
+          setModule(row, col, false);
         }
       }
     }
@@ -168,16 +206,13 @@ export function generateQrMatrix(text: string): boolean[][] {
   drawFinder(0, size - 7);
   drawFinder(size - 7, 0);
 
-  // Timing patterns
   for (let i = 8; i < size - 8; i++) {
     setModule(6, i, i % 2 === 0);
     setModule(i, 6, i % 2 === 0);
   }
 
-  // Dark module
   setModule(4 * chosenVersion + 9, 8, true);
 
-  // Reserve format info areas
   for (let i = 0; i < 9; i++) {
     if (!isFunction[8][i]) setModule(8, i, false);
     if (!isFunction[i][8]) setModule(i, 8, false);
@@ -187,32 +222,40 @@ export function generateQrMatrix(text: string): boolean[][] {
     if (!isFunction[size - 1 - i][8]) setModule(size - 1 - i, 8, false);
   }
 
-  // Alignment pattern for versions >= 2
-  if (chosenVersion >= 2) {
-    const alignPos = [6, 18, 22, 26, 30, 34][chosenVersion - 1];
-    const centers = [6, alignPos];
-    for (const ar of centers) {
-      for (const ac of centers) {
-        if (isFunction[ar][ac]) continue;
-        for (let dr = -2; dr <= 2; dr++) {
-          for (let dc = -2; dc <= 2; dc++) {
-            const isDark = Math.max(Math.abs(dr), Math.abs(dc)) !== 1;
-            setModule(ar + dr, ac + dc, isDark);
-          }
+  const centers = ALIGNMENT_POSITIONS[chosenVersion] || [];
+  for (const ar of centers) {
+    for (const ac of centers) {
+      if (isFunction[ar][ac]) continue;
+      for (let dr = -2; dr <= 2; dr++) {
+        for (let dc = -2; dc <= 2; dc++) {
+          const isDark = Math.max(Math.abs(dr), Math.abs(dc)) !== 1;
+          setModule(ar + dr, ac + dc, isDark);
         }
       }
     }
   }
 
-  // Place codewords in zigzag
+  if (chosenVersion >= 7) {
+    const vInfo = VERSION_INFO_BITS[chosenVersion];
+    for (let i = 0; i < 18; i++) {
+      const bit = ((vInfo >>> i) & 1) === 1;
+      const a = Math.floor(i / 3);
+      const b = (i % 3) + size - 11;
+      setModule(a, b, bit);
+      setModule(b, a, bit);
+    }
+  }
+
   let bitIdx = 0;
   const totalBitsCount = allCodewords.length * 8;
   let right = size - 1;
   let upward = true;
 
   while (right > 0) {
-    if (right === 6) right--; // Skip vertical timing column
-    const rows = upward ? Array.from({ length: size }, (_, i) => size - 1 - i) : Array.from({ length: size }, (_, i) => i);
+    if (right === 6) right--;
+    const rows = upward
+      ? Array.from({ length: size }, (_, i) => size - 1 - i)
+      : Array.from({ length: size }, (_, i) => i);
 
     for (const r of rows) {
       for (let c = 0; c < 2; c++) {
@@ -224,7 +267,6 @@ export function generateQrMatrix(text: string): boolean[][] {
             bit = ((byte >>> (7 - (bitIdx % 8))) & 1) === 1;
             bitIdx++;
           }
-          // Apply standard mask 0: (row + col) % 2 === 0
           const mask = (r + col) % 2 === 0;
           matrix[r][col] = bit !== mask;
         }
@@ -234,33 +276,21 @@ export function generateQrMatrix(text: string): boolean[][] {
     upward = !upward;
   }
 
-  // Format info: Level L + Mask 0 = 0b01000 ^ 0b101010000010010 = 0x77c4
-  const formatInfo = 0x77c4;
+  const formatInfo = 0x77c4; // Level L + Mask 0
   for (let i = 0; i < 15; i++) {
     const bit = ((formatInfo >>> (14 - i)) & 1) === 1;
-    if (i < 6) {
-      matrix[i][8] = bit;
-    } else if (i < 8) {
-      matrix[i + 1][8] = bit;
-    } else {
-      matrix[size - (15 - i)][8] = bit;
-    }
+    if (i < 6) matrix[i][8] = bit;
+    else if (i < 8) matrix[i + 1][8] = bit;
+    else matrix[size - (15 - i)][8] = bit;
 
-    if (i < 8) {
-      matrix[8][size - 1 - i] = bit;
-    } else if (i < 9) {
-      matrix[8][15 - i] = bit;
-    } else {
-      matrix[8][14 - i] = bit;
-    }
+    if (i < 8) matrix[8][size - 1 - i] = bit;
+    else if (i < 9) matrix[8][15 - i] = bit;
+    else matrix[8][14 - i] = bit;
   }
 
   return matrix.map(row => row.map(cell => Boolean(cell)));
 }
 
-/**
- * Renders an SVG path string for a given text.
- */
 export function generateQrSvgPath(text: string): { path: string; size: number } {
   const matrix = generateQrMatrix(text);
   const size = matrix.length;

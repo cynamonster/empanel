@@ -12,7 +12,7 @@ import {
   type SyncRole,
   type ConnectedPeer,
 } from '../types';
-import { db, createDefaultCase, getSavedViewerPin, saveViewerPin, clearSavedViewerPin } from '../db';
+import { db, createDefaultCase, getSavedViewerPin, saveViewerPin, clearSavedViewerPin, type NewCaseOptions } from '../db';
 import { getDemoCaseData } from '../data/demoCase';
 import { syncSession } from '../sync/syncSession';
 import { generatePin } from '../sync/crypto';
@@ -67,7 +67,7 @@ interface CaseContextValue {
 
   // Case operations
   switchCase: (caseId: string) => Promise<void>;
-  createNewCase: (type: 'civil' | 'criminal', customName?: string) => Promise<Case>;
+  createNewCase: (type: 'civil' | 'criminal', customName?: string, options?: NewCaseOptions) => Promise<Case>;
   updateActiveCase: (updates: Partial<Case>) => Promise<void>;
   deleteCase: (caseId: string) => Promise<void>;
 
@@ -184,6 +184,18 @@ export const CaseProvider: React.FC<{ children: React.ReactNode }> = ({ children
   peremptoryStrikesRef.current = peremptoryStrikes;
   const activeQuestionIdRef = useRef(activeQuestionId);
   activeQuestionIdRef.current = activeQuestionId;
+  const localTabChannelRef = useRef<BroadcastChannel | null>(null);
+  const localTabIdRef = useRef<string>(`tab-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`);
+
+  const notifyLocalTabs = () => {
+    try {
+      localTabChannelRef.current?.postMessage({
+        tabId: localTabIdRef.current,
+        caseId: activeCaseRef.current?.id,
+        ts: Date.now(),
+      });
+    } catch (e) {}
+  };
 
   const setActiveQuestionId = (id: string | null) => {
     activeQuestionIdRef.current = id;
@@ -306,7 +318,30 @@ export const CaseProvider: React.FC<{ children: React.ReactNode }> = ({ children
         });
       }
     });
+
+    // Keep multiple un-paired browser tabs on the same device synchronized with IndexedDB
+    try {
+      const ch = new BroadcastChannel('empanel-local-db-sync');
+      localTabChannelRef.current = ch;
+      ch.onmessage = (ev) => {
+        if (ev.data?.tabId && ev.data.tabId !== localTabIdRef.current) {
+          refreshData().catch(() => {});
+        }
+      };
+      return () => {
+        localTabChannelRef.current = null;
+        try { ch.close(); } catch (e) {}
+      };
+    } catch (e) {
+      return undefined;
+    }
   }, []);
+
+  useEffect(() => {
+    if (lastSyncActivity > 0) {
+      notifyLocalTabs();
+    }
+  }, [lastSyncActivity]);
 
   // Listen for real-time E2EE sync events from peers
   useEffect(() => {
@@ -767,12 +802,15 @@ export const CaseProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
-  const createNewCase = async (type: 'civil' | 'criminal', customName?: string) => {
-    const newCase = await createDefaultCase(type);
-    if (customName) {
-      newCase.name = customName;
-      await db.cases.put(newCase);
-    }
+  const createNewCase = async (
+    type: 'civil' | 'criminal',
+    customName?: string,
+    options: NewCaseOptions = {}
+  ) => {
+    const newCase = await createDefaultCase(type, {
+      ...options,
+      name: customName?.trim() || options.name,
+    });
     await refreshData();
     await switchCase(newCase.id);
     return newCase;

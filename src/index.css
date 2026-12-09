@@ -45,3 +45,24 @@
 .animate-border-sweep {
   animation: border-sweep 1.2s cubic-bezier(0.4, 0, 0.2, 1) forwards;
 }
+
+@media print {
+  html,
+  body,
+  #root,
+  .app-shell {
+    height: auto !important;
+    width: auto !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+    color: #000000 !important;
+  }
+
+  .no-print {
+    display: none !important;
+  }
+
+  .print-only {
+    display: block !important;
+  }
+}

@@ -134,6 +134,16 @@ export const SeatingBoxView: React.FC = () => {
   const [dragOverGalleryId, setDragOverGalleryId] = useState<string | null>(null);
   const [dragOverEmptyIndex, setDragOverEmptyIndex] = useState<number | null>(null);
   const [swappedJurorIds, setSwappedJurorIds] = useState<string[]>([]);
+  const [confirmHoverStrike, setConfirmHoverStrike] = useState<{
+    jurorId: string;
+    action: 'cause' | 'plaintiff' | 'defense';
+  } | null>(null);
+
+  useEffect(() => {
+    if (!confirmHoverStrike) return;
+    const timer = setTimeout(() => setConfirmHoverStrike(null), 3500);
+    return () => clearTimeout(timer);
+  }, [confirmHoverStrike]);
 
   const panelRef = useRef<HTMLDivElement>(null);
 
@@ -400,63 +410,97 @@ export const SeatingBoxView: React.FC = () => {
             </TouchDraggableJuror>
           </div>
 
-          {/* Strike for Cause button on top-left hover */}
-          <div className="absolute -top-2.5 -left-1 opacity-0 group-hover:opacity-100 transition-opacity z-30">
-            <Tooltip content="Struck for Cause" side="top" align="left">
+          {/* Strike for Cause button on top-left hover (2-step confirm guard) */}
+          <div
+            className={`absolute -top-2.5 -left-1 transition-opacity z-30 ${
+              confirmHoverStrike?.jurorId === juror.id && confirmHoverStrike.action === 'cause'
+                ? 'opacity-100'
+                : 'opacity-0 group-hover:opacity-100'
+            }`}
+          >
+            <Tooltip content="Challenge / Excuse for Cause (Click twice to confirm)" side="top" align="left">
               <button
+                type="button"
                 data-strike-action="true"
                 onClick={(e) => {
                   e.stopPropagation();
-                  recordCauseChallenge(
-                    juror.id,
-                    juror.strikeIntentNote || 'Excused for cause by court',
-                    'granted'
-                  );
+                  if (confirmHoverStrike?.jurorId === juror.id && confirmHoverStrike.action === 'cause') {
+                    setConfirmHoverStrike(null);
+                    recordCauseChallenge(
+                      juror.id,
+                      juror.strikeIntentNote || 'Excused for cause by court',
+                      'granted'
+                    );
+                  } else {
+                    setConfirmHoverStrike({ jurorId: juror.id, action: 'cause' });
+                  }
                 }}
-                className="bg-amber-950 hover:bg-amber-800 border border-amber-600 text-amber-200 rounded-full p-1 shadow transition-colors"
-                title="Struck for Cause"
+                className={`border text-amber-100 rounded-full shadow transition-all flex items-center space-x-1 ${
+                  confirmHoverStrike?.jurorId === juror.id && confirmHoverStrike.action === 'cause'
+                    ? 'bg-amber-600 border-amber-300 text-slate-950 font-black text-[10px] px-2 py-0.5 ring-2 ring-amber-300'
+                    : 'bg-amber-950 hover:bg-amber-800 border-amber-600 text-amber-200 p-1'
+                }`}
+                title="Challenge / Excuse for Cause"
               >
-                <ShieldAlert className="w-3.5 h-3.5 text-amber-300" />
+                <ShieldAlert className="w-3.5 h-3.5" />
+                {confirmHoverStrike?.jurorId === juror.id && confirmHoverStrike.action === 'cause' && (
+                  <span>Cause?</span>
+                )}
               </button>
             </Tooltip>
           </div>
 
-          {/* Quick Strike Buttons on top-right hover */}
-          <div className="absolute -top-2.5 right-1 flex items-center space-x-1 opacity-0 group-hover:opacity-100 transition-opacity z-30">
+          {/* Quick Strike Buttons on top-right hover (2-step confirm guard) */}
+          <div
+            className={`absolute -top-2.5 right-1 flex items-center space-x-1 transition-opacity z-30 ${
+              confirmHoverStrike?.jurorId === juror.id && confirmHoverStrike.action !== 'cause'
+                ? 'opacity-100'
+                : 'opacity-0 group-hover:opacity-100'
+            }`}
+          >
             <Tooltip
               content={
                 pRemaining > 0
-                  ? `Struck Peremptorily (${plaintiffLabel}) (${pRemaining} remaining)`
+                  ? `Strike Peremptorily (${plaintiffLabel}) (${pRemaining} remaining — click twice)`
                   : pRemaining === 0
-                  ? `Struck Peremptorily (${plaintiffLabel}) - 0 Remaining (Next is Excess)`
-                  : `Struck Peremptorily (${plaintiffLabel}) - Extra (+${Math.abs(pRemaining)}) [Statutory allotment exceeded]`
+                  ? `Strike Peremptorily (${plaintiffLabel}) - 0 Remaining (Next is Excess)`
+                  : `Strike Peremptorily (${plaintiffLabel}) - Extra (+${Math.abs(pRemaining)})`
               }
               side="top"
               align="right"
             >
               <button
+                type="button"
                 data-strike-action="true"
                 onClick={(e) => {
                   e.stopPropagation();
-                  recordPeremptoryStrike(juror.id, 'plaintiff_prosecution');
+                  if (confirmHoverStrike?.jurorId === juror.id && confirmHoverStrike.action === 'plaintiff') {
+                    setConfirmHoverStrike(null);
+                    recordPeremptoryStrike(
+                      juror.id,
+                      'plaintiff_prosecution',
+                      juror.strikeIntentNote || undefined
+                    );
+                  } else {
+                    setConfirmHoverStrike({ jurorId: juror.id, action: 'plaintiff' });
+                  }
                 }}
-                className={`relative rounded-full p-1 shadow transition-all border ${
-                  pRemaining > 0
-                    ? 'bg-rose-950 hover:bg-rose-800 border-rose-600 text-rose-200 cursor-pointer'
+                className={`relative rounded-full shadow transition-all border flex items-center space-x-1 ${
+                  confirmHoverStrike?.jurorId === juror.id && confirmHoverStrike.action === 'plaintiff'
+                    ? 'bg-rose-600 border-rose-300 text-white font-bold text-[10px] px-2 py-0.5 ring-2 ring-rose-300'
+                    : pRemaining > 0
+                    ? 'bg-rose-950 hover:bg-rose-800 border-rose-600 text-rose-200 p-1 cursor-pointer'
                     : pRemaining === 0
-                    ? 'bg-amber-950/90 hover:bg-amber-800 border-amber-500 text-amber-200 ring-1 ring-amber-400/50 cursor-pointer'
-                    : 'bg-amber-900 hover:bg-amber-800 border-amber-400 text-amber-100 ring-2 ring-amber-400/70 shadow-lg shadow-amber-950/60 cursor-pointer'
+                    ? 'bg-amber-950/90 hover:bg-amber-800 border-amber-500 text-amber-200 ring-1 ring-amber-400/50 p-1 cursor-pointer'
+                    : 'bg-amber-900 hover:bg-amber-800 border-amber-400 text-amber-100 ring-2 ring-amber-400/70 shadow-lg shadow-amber-950/60 p-1 cursor-pointer'
                 }`}
-                title={
-                  pRemaining > 0
-                    ? `Struck Peremptorily (${plaintiffLabel}) (${pRemaining} remaining)`
-                    : pRemaining === 0
-                    ? `Struck Peremptorily (${plaintiffLabel}) - 0 Remaining (Next is Excess)`
-                    : `Struck Peremptorily (${plaintiffLabel}) - Extra (+${Math.abs(pRemaining)})`
-                }
+                title={`Strike Peremptorily (${plaintiffLabel})`}
               >
-                <Gavel className="w-3 h-3 text-rose-300" />
-                {pRemaining < 0 && (
+                <Gavel className="w-3 h-3" />
+                {confirmHoverStrike?.jurorId === juror.id && confirmHoverStrike.action === 'plaintiff' && (
+                  <span>{activeCase.caseType === 'criminal' ? 'Pros?' : 'Plf?'}</span>
+                )}
+                {pRemaining < 0 && confirmHoverStrike?.jurorId !== juror.id && (
                   <span className="absolute -top-1.5 -right-1.5 bg-amber-500 text-slate-950 font-black text-[8px] px-1 rounded-full border border-amber-300 shadow leading-tight">
                     +{Math.abs(pRemaining)}
                   </span>
@@ -467,37 +511,46 @@ export const SeatingBoxView: React.FC = () => {
             <Tooltip
               content={
                 dRemaining > 0
-                  ? `Struck Peremptorily (Defense) (${dRemaining} remaining)`
+                  ? `Strike Peremptorily (Defense) (${dRemaining} remaining — click twice)`
                   : dRemaining === 0
-                  ? 'Struck Peremptorily (Defense) - 0 Remaining (Next is Excess)'
-                  : `Struck Peremptorily (Defense) - Extra (+${Math.abs(dRemaining)}) [Statutory allotment exceeded]`
+                  ? 'Strike Peremptorily (Defense) - 0 Remaining (Next is Excess)'
+                  : `Strike Peremptorily (Defense) - Extra (+${Math.abs(dRemaining)})`
               }
               side="top"
               align="right"
             >
               <button
+                type="button"
                 data-strike-action="true"
                 onClick={(e) => {
                   e.stopPropagation();
-                  recordPeremptoryStrike(juror.id, 'defense');
+                  if (confirmHoverStrike?.jurorId === juror.id && confirmHoverStrike.action === 'defense') {
+                    setConfirmHoverStrike(null);
+                    recordPeremptoryStrike(
+                      juror.id,
+                      'defense',
+                      juror.strikeIntentNote || undefined
+                    );
+                  } else {
+                    setConfirmHoverStrike({ jurorId: juror.id, action: 'defense' });
+                  }
                 }}
-                className={`relative rounded-full p-1 shadow transition-all border ${
-                  dRemaining > 0
-                    ? 'bg-blue-950 hover:bg-blue-800 border-blue-600 text-blue-200 cursor-pointer'
+                className={`relative rounded-full shadow transition-all border flex items-center space-x-1 ${
+                  confirmHoverStrike?.jurorId === juror.id && confirmHoverStrike.action === 'defense'
+                    ? 'bg-blue-600 border-blue-300 text-white font-bold text-[10px] px-2 py-0.5 ring-2 ring-blue-300'
+                    : dRemaining > 0
+                    ? 'bg-blue-950 hover:bg-blue-800 border-blue-600 text-blue-200 p-1 cursor-pointer'
                     : dRemaining === 0
-                    ? 'bg-amber-950/90 hover:bg-amber-800 border-amber-500 text-amber-200 ring-1 ring-amber-400/50 cursor-pointer'
-                    : 'bg-amber-900 hover:bg-amber-800 border-amber-400 text-amber-100 ring-2 ring-amber-400/70 shadow-lg shadow-amber-950/60 cursor-pointer'
+                    ? 'bg-amber-950/90 hover:bg-amber-800 border-amber-500 text-amber-200 ring-1 ring-amber-400/50 p-1 cursor-pointer'
+                    : 'bg-amber-900 hover:bg-amber-800 border-amber-400 text-amber-100 ring-2 ring-amber-400/70 shadow-lg shadow-amber-950/60 p-1 cursor-pointer'
                 }`}
-                title={
-                  dRemaining > 0
-                    ? `Struck Peremptorily (Defense) (${dRemaining} remaining)`
-                    : dRemaining === 0
-                    ? 'Struck Peremptorily (Defense) - 0 Remaining (Next is Excess)'
-                    : `Struck Peremptorily (Defense) - Extra (+${Math.abs(dRemaining)})`
-                }
+                title="Strike Peremptorily (Defense)"
               >
-                <Gavel className="w-3 h-3 text-blue-300" />
-                {dRemaining < 0 && (
+                <Gavel className="w-3 h-3" />
+                {confirmHoverStrike?.jurorId === juror.id && confirmHoverStrike.action === 'defense' && (
+                  <span>Def?</span>
+                )}
+                {dRemaining < 0 && confirmHoverStrike?.jurorId !== juror.id && (
                   <span className="absolute -top-1.5 -right-1.5 bg-amber-500 text-slate-950 font-black text-[8px] px-1 rounded-full border border-amber-300 shadow leading-tight">
                     +{Math.abs(dRemaining)}
                   </span>

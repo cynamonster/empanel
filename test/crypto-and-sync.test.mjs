@@ -160,3 +160,76 @@ test('Production dist/sw.js: build precaches all hashed JS and CSS bundles for o
     );
   }
 });
+
+test('Production src/utils/csvParser.ts: parses full MM/DD/YYYY and YYYY-MM-DD DOB values into age and birthYear', async () => {
+  const csvMod = await importTsModule('src/utils/csvParser.ts');
+
+  const usDob = csvMod.parseJurorAgeAndBirthYear('04/15/1980');
+  assert.equal(usDob.birthYear, '1980');
+  assert.ok(Number(usDob.age) >= 45 && Number(usDob.age) <= 47, `Unexpected calculated age: ${usDob.age}`);
+
+  const isoDob = csvMod.parseJurorAgeAndBirthYear('1992-01-10');
+  assert.equal(isoDob.birthYear, '1992');
+  assert.ok(Number(isoDob.age) >= 33 && Number(isoDob.age) <= 35);
+
+  const matrix = csvMod.parseDelimitedText(
+    'Juror #,Full Name,DOB,Occupation\n14,Elena Rostova,03/22/1978,Civil Engineer'
+  );
+  const jurors = csvMod.mapRowsToJurors(matrix, 'case-1');
+  assert.equal(jurors.length, 1);
+  assert.equal(jurors[0].birthYear, '1978');
+  assert.ok(Number(jurors[0].age) >= 47 && Number(jurors[0].age) <= 49);
+});
+
+test('Production src/utils/exportUtils.ts: escapes CSV formula prefixes and exports question hand-raises + Alt seats', async () => {
+  const exportMod = await importTsModule('src/utils/exportUtils.ts');
+
+  assert.equal(exportMod.sanitizeCsvCell('- hesitated on damages'), `"\'- hesitated on damages"`);
+  assert.equal(exportMod.sanitizeCsvCell('=CMD()'), `"\'=CMD()"`);
+  assert.equal(exportMod.sanitizeCsvCell('+ nodded strongly'), `"\'+ nodded strongly"`);
+  assert.equal(exportMod.sanitizeCsvCell(-2), '-2');
+
+  const csv = exportMod.buildJurorsCSVContent(
+    [
+      {
+        id: 'j-1',
+        caseId: 'c-1',
+        jurorNumber: '10',
+        fullName: 'Hannah Scott',
+        status: 'alternate',
+        seatNumber: 1,
+        isAlternate: true,
+        rating: 2,
+        strikeIntent: 'strike_cause',
+        strikeIntentNote: '- admitted bias',
+        notes: '=watch closely',
+        responses: { 'q-1': { answeredYes: true, note: 'Prior civil jury' } },
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ],
+    [{ id: 'q-1', caseId: 'c-1', text: 'Prior jury service?', order: 1, createdAt: 1 }]
+  );
+
+  assert.match(csv, /"Alt 1"/, 'CSV must distinguish Alt 1 from regular Seat 1');
+  assert.match(csv, /"YES — Prior civil jury"/, 'CSV must export group question responses and notes');
+  assert.match(csv, /"'- admitted bias"/, 'CSV must neutralize leading dash formula injection');
+  assert.match(csv, /"'=watch closely"/, 'CSV must neutralize leading equals formula injection');
+});
+
+test('Production src/utils/qrCode.ts: encodes multi-block Version 6–10 URLs (>110 chars) without corruption', async () => {
+  const qrMod = await importTsModule('src/utils/qrCode.ts');
+
+  const longUrl =
+    'https://empanel.app/#room=9f8e7d6c5b4a3210fedcba9876543210&key=A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8S9t0U1v2';
+  assert.ok(longUrl.length > 105, 'Test URL must trigger multi-block QR Version >= 6');
+
+  const matrix = qrMod.generateQrMatrix(longUrl);
+  assert.ok(matrix.length >= 41, `Expected QR Version >= 6 matrix (>=41x41), got ${matrix.length}`);
+  // Top-left 7x7 finder outer corners must be dark
+  assert.equal(matrix[0][0], true);
+  assert.equal(matrix[0][6], true);
+  assert.equal(matrix[6][0], true);
+  assert.equal(matrix[6][6], true);
+});
+
