@@ -1,5 +1,17 @@
-import React, { createContext, useContext, useEffect, useState, useMemo, useRef, useCallback } from 'react';
-import type { Case, Juror, Question, CauseChallenge, PeremptoryStrikeAction, ViewMode, SyncStatus, WhisperMessage, SyncRole, ConnectedPeer } from '../types';
+import React, { createContext, useContext, useEffect, useState, useMemo, useRef } from 'react';
+import {
+  isJurorEliminated,
+  type Case,
+  type Juror,
+  type Question,
+  type CauseChallenge,
+  type PeremptoryStrikeAction,
+  type ViewMode,
+  type SyncStatus,
+  type WhisperMessage,
+  type SyncRole,
+  type ConnectedPeer,
+} from '../types';
 import { db, createDefaultCase, getSavedViewerPin, saveViewerPin, clearSavedViewerPin } from '../db';
 import { getDemoCaseData } from '../data/demoCase';
 import { syncSession } from '../sync/syncSession';
@@ -12,7 +24,7 @@ interface CaseContextValue {
   questions: Question[];
   causeChallenges: CauseChallenge[];
   peremptoryStrikes: PeremptoryStrikeAction[];
-  
+
   // Selection and UI state
   selectedJurorId: string | null;
   setSelectedJurorId: (id: string | null) => void;
@@ -20,7 +32,7 @@ interface CaseContextValue {
   setActiveQuestionId: (id: string | null) => void;
   lastSelectedQuestionId: string | null;
   toggleQuestionLogger: () => void;
-  
+
   searchTerm: string;
   setSearchTerm: (term: string) => void;
   statusFilter: string;
@@ -37,9 +49,11 @@ interface CaseContextValue {
   syncAttempts: { current: number; max: number };
   syncLatency: number | null;
   connectedPeers: ConnectedPeer[];
+  peerDisplayName: string;
+  setPeerDisplayName: (name: string) => void;
   sessionEndedPrompt: boolean;
-  startHostingSync: () => Promise<string>;
-  joinSyncSession: (pin: string, requestedRole?: 'second_chair' | 'podium') => Promise<void>;
+  startHostingSync: (displayName?: string) => Promise<string>;
+  joinSyncSession: (pin: string, requestedRole?: 'second_chair' | 'podium', displayName?: string) => Promise<void>;
   changeSyncRole: (newRole: 'second_chair' | 'podium') => Promise<void>;
   resolveSessionEnded: (keepLocalCopy: boolean) => Promise<void>;
   burnSyncRoom: () => void;
@@ -64,6 +78,7 @@ interface CaseContextValue {
   assignSeat: (jurorId: string, seatNumber: number, isAlternate?: boolean) => Promise<void>;
   unseatJuror: (jurorId: string) => Promise<void>;
   setJurorRating: (jurorId: string, rating: number) => Promise<void>;
+  dismissJuror: (jurorId: string, reason?: string) => Promise<void>;
 
   // Question operations
   addQuestion: (text: string, category?: string) => Promise<Question>;
@@ -73,7 +88,13 @@ interface CaseContextValue {
 
   // Strike operations
   recordPeremptoryStrike: (jurorId: string, side: 'plaintiff_prosecution' | 'defense', notes?: string) => Promise<void>;
-  recordCauseChallenge: (jurorId: string, grounds: string, ruling: 'pending' | 'granted' | 'denied', comment?: string) => Promise<void>;
+  recordCauseChallenge: (
+    jurorId: string,
+    grounds: string,
+    ruling: 'pending' | 'granted' | 'denied',
+    comment?: string,
+    raisedBy?: 'our_side' | 'opponent'
+  ) => Promise<void>;
   revertStrike: (jurorId: string) => Promise<void>;
 
   // Undo / Redo
@@ -94,7 +115,7 @@ interface CaseContextValue {
 
   // Backup & Import
   restoreFromBackup: (backupData: any) => Promise<void>;
-  loadDemoCase: () => Promise<void>;
+  loadDemoCase: (variant?: 'criminal' | 'civil') => Promise<void>;
   refreshData: () => Promise<void>;
 
   lastSyncActivity: number;
@@ -109,69 +130,44 @@ export const CaseProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [questions, setQuestions] = useState<Question[]>([]);
   const [causeChallenges, setCauseChallenges] = useState<CauseChallenge[]>([]);
   const [peremptoryStrikes, setPeremptoryStrikes] = useState<PeremptoryStrikeAction[]>([]);
-  
+
   const [selectedJurorId, setSelectedJurorId] = useState<string | null>(null);
   const [activeQuestionId, setActiveQuestionIdState] = useState<string | null>(null);
   const [lastSelectedQuestionId, setLastSelectedQuestionId] = useState<string | null>(null);
-
-  const setActiveQuestionId = (id: string | null) => {
-    setActiveQuestionIdState(id);
-    if (id && id !== 'new') {
-      setLastSelectedQuestionId(id);
-    }
-  };
-
-  const toggleQuestionLogger = () => {
-    if (activeQuestionId) {
-      setActiveQuestionIdState(null);
-    } else {
-      setSelectedJurorId(null);
-      if (lastSelectedQuestionId && questions.some(q => q.id === lastSelectedQuestionId)) {
-        setActiveQuestionIdState(lastSelectedQuestionId);
-      } else if (questions.length > 0) {
-        setActiveQuestionIdState(questions[0].id);
-      } else {
-        const newQ: Question = {
-          id: `q-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
-          caseId: activeCase?.id || 'default',
-          text: 'Have you or a family member ever had experience with law enforcement?',
-          category: 'General',
-          order: 1,
-          createdAt: Date.now(),
-        };
-        db.questions.add(newQ).catch(() => {});
-        setQuestions(prev => [...prev, newQ]);
-        setActiveQuestionIdState(newQ.id);
-      }
-    }
-  };
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
 
+  const [peerDisplayName, setPeerDisplayNameState] = useState<string>(() => {
+    try {
+      return (typeof window !== 'undefined' && localStorage.getItem('empanel_peer_name')) || '';
+    } catch (e) {
+      return '';
+    }
+  });
+
+  const setPeerDisplayName = (name: string) => {
+    setPeerDisplayNameState(name);
+    try {
+      if (name.trim()) {
+        localStorage.setItem('empanel_peer_name', name.trim());
+      } else {
+        localStorage.removeItem('empanel_peer_name');
+      }
+    } catch (e) {}
+    syncSession.setDisplayName(name);
+  };
+
   // View Mode & E2EE Sync State
-  const [viewMode, setViewMode] = useState<ViewMode>(() => {
-    try {
-      if (typeof window !== 'undefined' && localStorage.getItem('empanel_viewer_pin')) {
-        return 'podium';
-      }
-    } catch (e) {}
-    return 'table';
-  });
+  const [viewMode, setViewMode] = useState<ViewMode>('table');
   const [syncStatus, setSyncStatus] = useState<SyncStatus>('idle');
-  const [syncRole, setSyncRole] = useState<SyncRole>(() => {
-    try {
-      if (typeof window !== 'undefined' && localStorage.getItem('empanel_viewer_pin')) {
-        return 'second_chair';
-      }
-    } catch (e) {}
-    return null;
-  });
+  const [syncRole, setSyncRole] = useState<SyncRole>(null);
   const [syncPin, setSyncPin] = useState<string | null>(null);
   const [syncAttempts, setSyncAttempts] = useState<{ current: number; max: number }>({ current: 0, max: 3 });
   const [syncLatency, setSyncLatency] = useState<number | null>(null);
   const [connectedPeers, setConnectedPeers] = useState<ConnectedPeer[]>([]);
   const [sessionEndedPrompt, setSessionEndedPrompt] = useState(false);
   const priorCaseIdRef = useRef<string | null>(null);
+  const syncedCaseIdRef = useRef<string | null>(null);
   const [whispers, setWhispers] = useState<WhisperMessage[]>([]);
   const [activeWhisper, setActiveWhisper] = useState<WhisperMessage | null>(null);
   const [lastSyncActivity, setLastSyncActivity] = useState<number>(0);
@@ -186,6 +182,48 @@ export const CaseProvider: React.FC<{ children: React.ReactNode }> = ({ children
   causeChallengesRef.current = causeChallenges;
   const peremptoryStrikesRef = useRef(peremptoryStrikes);
   peremptoryStrikesRef.current = peremptoryStrikes;
+  const activeQuestionIdRef = useRef(activeQuestionId);
+  activeQuestionIdRef.current = activeQuestionId;
+
+  const setActiveQuestionId = (id: string | null) => {
+    activeQuestionIdRef.current = id;
+    setActiveQuestionIdState(id);
+    if (id && id !== 'new') {
+      setLastSelectedQuestionId(id);
+    }
+    syncSession.sendMutation({ type: 'SET_ACTIVE_QUESTION', questionId: id === 'new' ? null : id });
+  };
+
+  const toggleQuestionLogger = () => {
+    if (activeQuestionIdRef.current) {
+      setActiveQuestionId(null);
+    } else {
+      setSelectedJurorId(null);
+      const currentQuestions = questionsRef.current;
+      if (lastSelectedQuestionId && currentQuestions.some(q => q.id === lastSelectedQuestionId)) {
+        setActiveQuestionId(lastSelectedQuestionId);
+      } else if (currentQuestions.length > 0) {
+        setActiveQuestionId(currentQuestions[0].id);
+      } else {
+        const isCivil = activeCaseRef.current?.caseType === 'civil';
+        const newQ: Question = {
+          id: `q-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+          caseId: activeCaseRef.current?.id || 'default',
+          text: isCivil
+            ? 'Have you or a close family member ever been a party to a civil lawsuit or filed an injury claim?'
+            : 'Have you or a family member ever had experience with law enforcement?',
+          category: 'General',
+          order: 1,
+          createdAt: Date.now(),
+        };
+        db.questions.add(newQ).catch(() => {});
+        questionsRef.current = [...currentQuestions, newQ];
+        setQuestions(questionsRef.current);
+        syncSession.sendMutation({ type: 'ADD_QUESTION', question: newQ });
+        setActiveQuestionId(newQ.id);
+      }
+    }
+  };
 
   // History for Undo / Redo
   const [undoStack, setUndoStack] = useState<{
@@ -203,26 +241,37 @@ export const CaseProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setUndoStack(prev => [
       ...prev.slice(-35),
       {
-        jurors: JSON.parse(JSON.stringify(jurors)),
-        peremptoryStrikes: JSON.parse(JSON.stringify(peremptoryStrikes)),
-        causeChallenges: JSON.parse(JSON.stringify(causeChallenges)),
-      }
+        jurors: JSON.parse(JSON.stringify(jurorsRef.current)),
+        peremptoryStrikes: JSON.parse(JSON.stringify(peremptoryStrikesRef.current)),
+        causeChallenges: JSON.parse(JSON.stringify(causeChallengesRef.current)),
+      },
     ]);
     setRedoStack([]);
   };
+
+  const buildSnapshotPayload = () => ({
+    activeCase: activeCaseRef.current,
+    jurors: jurorsRef.current,
+    questions: questionsRef.current,
+    causeChallenges: causeChallengesRef.current,
+    peremptoryStrikes: peremptoryStrikesRef.current,
+    activeQuestionId: activeQuestionIdRef.current,
+  });
 
   const refreshData = async () => {
     const allCases = await db.cases.orderBy('updatedAt').reverse().toArray();
     setCases(allCases);
 
-    let currentCase = activeCase;
+    let currentCase = activeCaseRef.current;
     if (!currentCase && allCases.length > 0) {
       currentCase = allCases[0];
+      activeCaseRef.current = currentCase;
       setActiveCase(currentCase);
     } else if (allCases.length === 0) {
       const def = await createDefaultCase('criminal');
       setCases([def]);
       currentCase = def;
+      activeCaseRef.current = def;
       setActiveCase(def);
     }
 
@@ -234,6 +283,11 @@ export const CaseProvider: React.FC<{ children: React.ReactNode }> = ({ children
         db.peremptoryStrikes.where('caseId').equals(currentCase.id).reverse().sortBy('timestamp'),
       ]);
 
+      jurorsRef.current = caseJurors;
+      questionsRef.current = caseQuestions;
+      causeChallengesRef.current = caseCauses;
+      peremptoryStrikesRef.current = caseStrikes;
+
       setJurors(caseJurors);
       setQuestions(caseQuestions);
       setCauseChallenges(caseCauses);
@@ -244,49 +298,33 @@ export const CaseProvider: React.FC<{ children: React.ReactNode }> = ({ children
   useEffect(() => {
     refreshData();
 
-    // Auto-reconnect viewer session if a PIN is stored in IndexedDB / localStorage
     getSavedViewerPin().then(savedPin => {
       if (savedPin) {
-        joinSyncSession(savedPin).catch(err => {
+        const savedRole = (localStorage.getItem('empanel_viewer_role') as 'second_chair' | 'podium') || 'second_chair';
+        joinSyncSession(savedPin, savedRole).catch(err => {
           console.warn('Failed to auto-reconnect viewer session:', err);
         });
       }
     });
   }, []);
 
-  // Listen for real-time E2EE sync events from peer (Podium or Second Chair)
+  // Listen for real-time E2EE sync events from peers
   useEffect(() => {
     syncSession.setEvents({
       onStatusChange: (status) => {
         setSyncStatus(status);
-        if (status === 'connected_p2p' || status === 'connected_relay') {
-          if (syncSession.getRole() === 'host') {
-            // Broadcast initial state snapshot to the newly paired viewer
-            syncSession.sendMutation({
-              type: 'SNAPSHOT',
-              payload: {
-                activeCase: activeCaseRef.current,
-                jurors: jurorsRef.current,
-                questions: questionsRef.current,
-                causeChallenges: causeChallengesRef.current,
-                peremptoryStrikes: peremptoryStrikesRef.current,
-              },
-            });
-          }
+        if ((status === 'connected_p2p' || status === 'connected_relay') && syncSession.getRole() === 'host') {
+          syncSession.sendMutation({
+            type: 'SNAPSHOT',
+            payload: buildSnapshotPayload(),
+          });
         }
       },
       onPeerJoined: () => {
         if (syncSession.getRole() === 'host') {
-          // Re-broadcast state snapshot when additional peers join
           syncSession.sendMutation({
             type: 'SNAPSHOT',
-            payload: {
-              activeCase: activeCaseRef.current,
-              jurors: jurorsRef.current,
-              questions: questionsRef.current,
-              causeChallenges: causeChallengesRef.current,
-              peremptoryStrikes: peremptoryStrikesRef.current,
-            },
+            payload: buildSnapshotPayload(),
           });
         }
       },
@@ -303,218 +341,379 @@ export const CaseProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setSyncLatency(latencyMs);
       },
       onWhisperReceived: (whisper) => {
-        setWhispers(prev => [whisper, ...prev]);
+        setWhispers(prev => (prev.some(w => w.id === whisper.id) ? prev : [whisper, ...prev]));
         setActiveWhisper(whisper);
       },
       onMutationReceived: async (mutation) => {
         setLastSyncActivity(Date.now());
         switch (mutation.type) {
-          case 'SNAPSHOT':
-            if (mutation.payload.activeCase) {
-              setActiveCase(mutation.payload.activeCase);
-              db.cases.put(mutation.payload.activeCase).catch(() => {});
+          case 'SNAPSHOT': {
+            const incomingCase = mutation.payload.activeCase;
+            if (incomingCase) {
+              if (syncSession.getRole() !== 'host' && incomingCase.id !== priorCaseIdRef.current) {
+                syncedCaseIdRef.current = incomingCase.id;
+              }
+              activeCaseRef.current = incomingCase;
+              setActiveCase(incomingCase);
+              setCases(prev => {
+                const exists = prev.some(c => c.id === incomingCase.id);
+                return exists ? prev.map(c => (c.id === incomingCase.id ? incomingCase : c)) : [incomingCase, ...prev];
+              });
+              await db.cases.put(incomingCase).catch(() => {});
             }
-            if (mutation.payload.jurors) {
+            const targetCaseId = incomingCase?.id || activeCaseRef.current?.id;
+            if (Array.isArray(mutation.payload.jurors)) {
+              jurorsRef.current = mutation.payload.jurors;
               setJurors(mutation.payload.jurors);
-              db.jurors.bulkPut(mutation.payload.jurors).catch(() => {});
+              if (targetCaseId) {
+                await db.jurors.where('caseId').equals(targetCaseId).delete().catch(() => {});
+              }
+              if (mutation.payload.jurors.length > 0) {
+                await db.jurors.bulkPut(mutation.payload.jurors).catch(() => {});
+              }
             }
-            if (mutation.payload.questions) {
+            if (Array.isArray(mutation.payload.questions)) {
+              questionsRef.current = mutation.payload.questions;
               setQuestions(mutation.payload.questions);
-              db.questions.bulkPut(mutation.payload.questions).catch(() => {});
+              if (targetCaseId) {
+                await db.questions.where('caseId').equals(targetCaseId).delete().catch(() => {});
+              }
+              if (mutation.payload.questions.length > 0) {
+                await db.questions.bulkPut(mutation.payload.questions).catch(() => {});
+              }
             }
-            if (mutation.payload.causeChallenges) {
+            if (Array.isArray(mutation.payload.causeChallenges)) {
+              causeChallengesRef.current = mutation.payload.causeChallenges;
               setCauseChallenges(mutation.payload.causeChallenges);
-              db.causeChallenges.bulkPut(mutation.payload.causeChallenges).catch(() => {});
+              if (targetCaseId) {
+                await db.causeChallenges.where('caseId').equals(targetCaseId).delete().catch(() => {});
+              }
+              if (mutation.payload.causeChallenges.length > 0) {
+                await db.causeChallenges.bulkPut(mutation.payload.causeChallenges).catch(() => {});
+              }
             }
-            if (mutation.payload.peremptoryStrikes) {
+            if (Array.isArray(mutation.payload.peremptoryStrikes)) {
+              peremptoryStrikesRef.current = mutation.payload.peremptoryStrikes;
               setPeremptoryStrikes(mutation.payload.peremptoryStrikes);
-              db.peremptoryStrikes.bulkPut(mutation.payload.peremptoryStrikes).catch(() => {});
+              if (targetCaseId) {
+                await db.peremptoryStrikes.where('caseId').equals(targetCaseId).delete().catch(() => {});
+              }
+              if (mutation.payload.peremptoryStrikes.length > 0) {
+                await db.peremptoryStrikes.bulkPut(mutation.payload.peremptoryStrikes).catch(() => {});
+              }
+            }
+            if (mutation.payload.activeQuestionId !== undefined) {
+              activeQuestionIdRef.current = mutation.payload.activeQuestionId;
+              setActiveQuestionIdState(mutation.payload.activeQuestionId);
             }
             break;
+          }
 
           case 'REQUEST_SNAPSHOT':
             if (syncSession.getRole() === 'host') {
               syncSession.sendMutation({
                 type: 'SNAPSHOT',
-                payload: {
-                  activeCase: activeCaseRef.current,
-                  jurors: jurorsRef.current,
-                  questions: questionsRef.current,
-                  causeChallenges: causeChallengesRef.current,
-                  peremptoryStrikes: peremptoryStrikesRef.current,
-                },
+                payload: buildSnapshotPayload(),
               });
             }
             break;
 
-          case 'BATCH_JUROR_UPDATE':
-            setJurors(prev => {
-              const map = new Map(mutation.jurors.map((u: any) => [u.id, u]));
-              return prev.map(j => map.get(j.id) || j);
-            });
-            db.jurors.bulkPut(mutation.jurors).catch(() => {});
+          case 'SET_ACTIVE_QUESTION':
+            activeQuestionIdRef.current = mutation.questionId;
+            setActiveQuestionIdState(mutation.questionId);
+            if (mutation.questionId) {
+              setLastSelectedQuestionId(mutation.questionId);
+            }
             break;
 
-          case 'UPDATE_JUROR':
-            setJurors(prev => {
-              const updated = prev.map(j => (j.id === mutation.jurorId ? { ...j, ...mutation.updates, updatedAt: Date.now() } : j));
-              const juror = updated.find(j => j.id === mutation.jurorId);
-              if (juror) db.jurors.put(juror).catch(() => {});
-              return updated;
-            });
+          case 'ADD_JURORS': {
+            const incoming: Juror[] = mutation.jurors || [];
+            if (incoming.length === 0) break;
+            const incomingIds = new Set(incoming.map(j => j.id));
+            const next = [...jurorsRef.current.filter(j => !incomingIds.has(j.id)), ...incoming];
+            jurorsRef.current = next;
+            setJurors(next);
+            db.jurors.bulkPut(incoming).catch(() => {});
             break;
+          }
+
+          case 'BATCH_JUROR_UPDATE': {
+            const map = new Map(mutation.jurors.map((u: Juror) => [u.id, u]));
+            const next = jurorsRef.current.map(j => map.get(j.id) || j);
+            jurorsRef.current = next;
+            setJurors(next);
+            db.jurors.bulkPut(mutation.jurors).catch(() => {});
+            break;
+          }
+
+          case 'UPDATE_JUROR': {
+            let updatedJuror: Juror | undefined;
+            const next = jurorsRef.current.map(j => {
+              if (j.id === mutation.jurorId) {
+                const merged: Juror = { ...j, ...mutation.updates, updatedAt: Date.now() };
+                updatedJuror = merged;
+                return merged;
+              }
+              return j;
+            });
+            jurorsRef.current = next;
+            setJurors(next);
+            if (updatedJuror) {
+              db.jurors.put(updatedJuror).catch(() => {});
+            }
+            break;
+          }
 
           case 'DELETE_JUROR': {
             const { jurorId } = mutation;
             db.jurors.delete(jurorId).catch(() => {});
-            setJurors(prev => prev.filter(j => j.id !== jurorId));
-            if (selectedJurorId === jurorId) {
-              setSelectedJurorId(null);
+            const nextJurors = jurorsRef.current.filter(j => j.id !== jurorId);
+            jurorsRef.current = nextJurors;
+            setJurors(nextJurors);
+            setSelectedJurorId(prev => (prev === jurorId ? null : prev));
+            if (activeCaseRef.current?.galleryOrder?.includes(jurorId)) {
+              const updatedOrder = activeCaseRef.current.galleryOrder.map(id => (id === jurorId ? null : id));
+              const updatedCase = { ...activeCaseRef.current, galleryOrder: updatedOrder, updatedAt: Date.now() };
+              activeCaseRef.current = updatedCase;
+              setActiveCase(updatedCase);
+              db.cases.put(updatedCase).catch(() => {});
             }
-            setActiveCase(prev => {
-              if (!prev || !prev.galleryOrder?.includes(jurorId)) return prev;
-              const updatedOrder = prev.galleryOrder.map(id => id === jurorId ? null : id);
-              const updated = { ...prev, galleryOrder: updatedOrder, updatedAt: Date.now() };
-              db.cases.put(updated).catch(() => {});
-              return updated;
-            });
             db.peremptoryStrikes.where('jurorId').equals(jurorId).delete().catch(() => {});
             db.causeChallenges.where('jurorId').equals(jurorId).delete().catch(() => {});
-            setPeremptoryStrikes(prev => prev.filter(s => s.jurorId !== jurorId));
-            setCauseChallenges(prev => prev.filter(c => c.jurorId !== jurorId));
+            const nextStrikes = peremptoryStrikesRef.current.filter(s => s.jurorId !== jurorId);
+            const nextCauses = causeChallengesRef.current.filter(c => c.jurorId !== jurorId);
+            peremptoryStrikesRef.current = nextStrikes;
+            causeChallengesRef.current = nextCauses;
+            setPeremptoryStrikes(nextStrikes);
+            setCauseChallenges(nextCauses);
             break;
           }
 
-          case 'UPDATE_CASE':
-            setActiveCase(prev => {
-              if (!prev) return null;
-              const updated = { ...prev, ...mutation.updates, updatedAt: Date.now() };
-              db.cases.put(updated).catch(() => {});
-              return updated;
-            });
+          case 'UPDATE_CASE': {
+            if (!activeCaseRef.current) break;
+            const updated = { ...activeCaseRef.current, ...mutation.updates, updatedAt: Date.now() };
+            activeCaseRef.current = updated;
+            setActiveCase(updated);
+            setCases(prev => prev.map(c => (c.id === updated.id ? updated : c)));
+            db.cases.put(updated).catch(() => {});
             break;
+          }
 
-          case 'TOGGLE_RESPONSE':
-            setJurors(prev => {
-              const updated = prev.map(j => {
-                if (j.id !== mutation.jurorId) return j;
-                const existing = j.responses?.[mutation.questionId]?.answeredYes;
-                const existingNote = j.responses?.[mutation.questionId]?.note;
-                return {
-                  ...j,
-                  responses: {
-                    ...(j.responses || {}),
-                    [mutation.questionId]: {
-                      answeredYes: !existing,
-                      note: existingNote,
-                    },
-                  },
-                };
-              });
-              const juror = updated.find(j => j.id === mutation.jurorId);
-              if (juror) db.jurors.put(juror).catch(() => {});
-              return updated;
-            });
+          case 'ADD_QUESTION': {
+            const q: Question = mutation.question;
+            if (!q || questionsRef.current.some(existing => existing.id === q.id)) break;
+            const next = [...questionsRef.current, q].sort((a, b) => a.order - b.order);
+            questionsRef.current = next;
+            setQuestions(next);
+            db.questions.put(q).catch(() => {});
             break;
+          }
 
-          case 'ASSIGN_SEAT':
-            setJurors(prev => {
-              const updated = prev.map(j => {
-                if (j.id === mutation.jurorId) {
-                  return {
-                    ...j,
-                    seatNumber: mutation.seatNumber,
-                    isAlternate: mutation.isAlternate,
-                    status: mutation.isAlternate ? ('alternate' as const) : ('seated' as const),
-                  };
-                }
-                return j;
-              });
-              const juror = updated.find(j => j.id === mutation.jurorId);
-              if (juror) db.jurors.put(juror).catch(() => {});
-              return updated;
+          case 'UPDATE_QUESTION': {
+            let target: Question | undefined;
+            const next = questionsRef.current.map(q => {
+              if (q.id === mutation.questionId) {
+                const merged: Question = { ...q, ...mutation.updates };
+                target = merged;
+                return merged;
+              }
+              return q;
             });
+            questionsRef.current = next;
+            setQuestions(next);
+            if (target) db.questions.put(target).catch(() => {});
             break;
+          }
 
-          case 'UNSEAT_JUROR':
-            setJurors(prev => {
-              const updated = prev.map(j => {
-                if (j.id === mutation.jurorId) {
-                  return {
-                    ...j,
-                    seatNumber: undefined,
-                    isAlternate: false,
-                    status: j.status === 'seated' || j.status === 'alternate' ? ('active' as const) : j.status,
-                  };
-                }
-                return j;
-              });
-              const juror = updated.find(j => j.id === mutation.jurorId);
-              if (juror) db.jurors.put(juror).catch(() => {});
-              return updated;
-            });
-            break;
-
-          case 'RECORD_STRIKE':
-            setPeremptoryStrikes(prev => [mutation.strike, ...prev]);
-            db.peremptoryStrikes.put(mutation.strike).catch(() => {});
-            setJurors(prev => {
-              const updated = prev.map(j =>
-                j.id === mutation.strike.jurorId
-                  ? {
-                      ...j,
-                      status:
-                        mutation.strike.side === 'plaintiff_prosecution'
-                          ? ('struck_plaintiff' as const)
-                          : ('struck_defense' as const),
-                      seatNumber: undefined,
-                      isAlternate: false,
-                    }
-                  : j
-              );
-              const juror = updated.find(j => j.id === mutation.strike.jurorId);
-              if (juror) db.jurors.put(juror).catch(() => {});
-              return updated;
-            });
-            break;
-
-          case 'RECORD_CAUSE':
-            setCauseChallenges(prev => [mutation.challenge, ...prev]);
-            db.causeChallenges.put(mutation.challenge).catch(() => {});
-            if (mutation.challenge.ruling === 'granted') {
-              setJurors(prev => {
-                const updated = prev.map(j =>
-                  j.id === mutation.challenge.jurorId
-                    ? { ...j, status: 'cause_granted' as const, seatNumber: undefined, isAlternate: false }
-                    : j
-                );
-                const juror = updated.find(j => j.id === mutation.challenge.jurorId);
-                if (juror) db.jurors.put(juror).catch(() => {});
-                return updated;
-              });
+          case 'DELETE_QUESTION': {
+            const next = questionsRef.current.filter(q => q.id !== mutation.questionId);
+            questionsRef.current = next;
+            setQuestions(next);
+            db.questions.delete(mutation.questionId).catch(() => {});
+            if (activeQuestionIdRef.current === mutation.questionId) {
+              activeQuestionIdRef.current = null;
+              setActiveQuestionIdState(null);
             }
             break;
+          }
 
-          case 'REVERT_STRIKE':
-            setPeremptoryStrikes(prev => prev.filter(s => s.jurorId !== mutation.jurorId));
-            setCauseChallenges(prev => prev.filter(c => c.jurorId !== mutation.jurorId));
+          case 'SET_RESPONSE': {
+            let target: Juror | undefined;
+            const next = jurorsRef.current.map(j => {
+              if (j.id !== mutation.jurorId) return j;
+              target = {
+                ...j,
+                responses: {
+                  ...(j.responses || {}),
+                  [mutation.questionId]: mutation.response,
+                },
+                updatedAt: Date.now(),
+              };
+              return target;
+            });
+            jurorsRef.current = next;
+            setJurors(next);
+            if (target) db.jurors.put(target).catch(() => {});
+            break;
+          }
+
+          case 'TOGGLE_RESPONSE': {
+            let target: Juror | undefined;
+            const next = jurorsRef.current.map(j => {
+              if (j.id !== mutation.jurorId) return j;
+              const existing = j.responses?.[mutation.questionId]?.answeredYes;
+              const existingNote = j.responses?.[mutation.questionId]?.note;
+              target = {
+                ...j,
+                responses: {
+                  ...(j.responses || {}),
+                  [mutation.questionId]: {
+                    answeredYes: !existing,
+                    note: existingNote,
+                  },
+                },
+                updatedAt: Date.now(),
+              };
+              return target;
+            });
+            jurorsRef.current = next;
+            setJurors(next);
+            if (target) db.jurors.put(target).catch(() => {});
+            break;
+          }
+
+          case 'ASSIGN_SEAT': {
+            let target: Juror | undefined;
+            const next = jurorsRef.current.map(j => {
+              if (j.id === mutation.jurorId) {
+                target = {
+                  ...j,
+                  seatNumber: mutation.seatNumber,
+                  isAlternate: mutation.isAlternate,
+                  status: mutation.isAlternate ? ('alternate' as const) : ('seated' as const),
+                };
+                return target;
+              }
+              return j;
+            });
+            jurorsRef.current = next;
+            setJurors(next);
+            if (target) db.jurors.put(target).catch(() => {});
+            break;
+          }
+
+          case 'UNSEAT_JUROR': {
+            let target: Juror | undefined;
+            const next = jurorsRef.current.map(j => {
+              if (j.id === mutation.jurorId) {
+                target = {
+                  ...j,
+                  seatNumber: undefined,
+                  isAlternate: false,
+                  status: j.status === 'seated' || j.status === 'alternate' ? ('active' as const) : j.status,
+                };
+                return target;
+              }
+              return j;
+            });
+            jurorsRef.current = next;
+            setJurors(next);
+            if (target) db.jurors.put(target).catch(() => {});
+            break;
+          }
+
+          case 'RECORD_STRIKE': {
+            if (!peremptoryStrikesRef.current.some(s => s.id === mutation.strike.id)) {
+              const nextStrikes = [mutation.strike, ...peremptoryStrikesRef.current];
+              peremptoryStrikesRef.current = nextStrikes;
+              setPeremptoryStrikes(nextStrikes);
+              db.peremptoryStrikes.put(mutation.strike).catch(() => {});
+            }
+            let target: Juror | undefined;
+            const nextJurors = jurorsRef.current.map(j => {
+              if (j.id !== mutation.strike.jurorId) return j;
+              target = {
+                ...j,
+                status:
+                  mutation.strike.side === 'plaintiff_prosecution'
+                    ? ('struck_plaintiff' as const)
+                    : ('struck_defense' as const),
+                seatNumber: undefined,
+                isAlternate: false,
+              };
+              return target;
+            });
+            jurorsRef.current = nextJurors;
+            setJurors(nextJurors);
+            if (target) db.jurors.put(target).catch(() => {});
+            break;
+          }
+
+          case 'RECORD_CAUSE': {
+            const exists = causeChallengesRef.current.some(c => c.id === mutation.challenge.id);
+            const nextCauses = exists
+              ? causeChallengesRef.current.map(c => (c.id === mutation.challenge.id ? mutation.challenge : c))
+              : [mutation.challenge, ...causeChallengesRef.current];
+            causeChallengesRef.current = nextCauses;
+            setCauseChallenges(nextCauses);
+            db.causeChallenges.put(mutation.challenge).catch(() => {});
+
+            let target: Juror | undefined;
+            const nextJurors = jurorsRef.current.map(j => {
+              if (j.id !== mutation.challenge.jurorId) return j;
+              const ruling = mutation.challenge.ruling;
+              target = {
+                ...j,
+                status:
+                  ruling === 'granted'
+                    ? ('cause_granted' as const)
+                    : ruling === 'denied'
+                    ? ('cause_denied' as const)
+                    : j.status,
+                statusNotes: `Cause Challenge: ${mutation.challenge.grounds} (${String(ruling).toUpperCase()})`,
+                seatNumber: ruling === 'granted' ? undefined : j.seatNumber,
+                isAlternate: ruling === 'granted' ? false : j.isAlternate,
+              };
+              return target;
+            });
+            jurorsRef.current = nextJurors;
+            setJurors(nextJurors);
+            if (target) db.jurors.put(target).catch(() => {});
+            break;
+          }
+
+          case 'REVERT_STRIKE': {
+            const nextStrikes = peremptoryStrikesRef.current.filter(s => s.jurorId !== mutation.jurorId);
+            const nextCauses = causeChallengesRef.current.filter(c => c.jurorId !== mutation.jurorId);
+            peremptoryStrikesRef.current = nextStrikes;
+            causeChallengesRef.current = nextCauses;
+            setPeremptoryStrikes(nextStrikes);
+            setCauseChallenges(nextCauses);
             db.peremptoryStrikes.where('jurorId').equals(mutation.jurorId).delete().catch(() => {});
             db.causeChallenges.where('jurorId').equals(mutation.jurorId).delete().catch(() => {});
-            setJurors(prev => {
-              const updated = prev.map(j => {
-                if (j.id === mutation.jurorId) {
-                  return {
-                    ...j,
-                    status: j.seatNumber !== undefined ? (j.isAlternate ? ('alternate' as const) : ('seated' as const)) : ('active' as const),
-                  };
-                }
-                return j;
-              });
-              const juror = updated.find(j => j.id === mutation.jurorId);
-              if (juror) db.jurors.put(juror).catch(() => {});
-              return updated;
+
+            let target: Juror | undefined;
+            const nextJurors = jurorsRef.current.map(j => {
+              if (j.id === mutation.jurorId) {
+                target = {
+                  ...j,
+                  status:
+                    j.seatNumber !== undefined
+                      ? j.isAlternate
+                        ? ('alternate' as const)
+                        : ('seated' as const)
+                      : ('active' as const),
+                  statusNotes: undefined,
+                };
+                return target;
+              }
+              return j;
             });
+            jurorsRef.current = nextJurors;
+            setJurors(nextJurors);
+            if (target) db.jurors.put(target).catch(() => {});
             break;
+          }
 
           case 'DISMISS_WHISPER':
             setActiveWhisper(prev => (prev?.id === mutation.messageId ? null : prev));
@@ -530,19 +729,41 @@ export const CaseProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const switchCase = async (caseId: string) => {
     const target = await db.cases.get(caseId);
     if (target) {
+      activeCaseRef.current = target;
       setActiveCase(target);
       setSelectedJurorId(null);
-      setActiveQuestionId(null);
+      activeQuestionIdRef.current = null;
+      setActiveQuestionIdState(null);
+      setUndoStack([]);
+      setRedoStack([]);
       const [caseJurors, caseQuestions, caseCauses, caseStrikes] = await Promise.all([
         db.jurors.where('caseId').equals(target.id).toArray(),
         db.questions.where('caseId').equals(target.id).sortBy('order'),
         db.causeChallenges.where('caseId').equals(target.id).reverse().sortBy('timestamp'),
         db.peremptoryStrikes.where('caseId').equals(target.id).reverse().sortBy('timestamp'),
       ]);
+      jurorsRef.current = caseJurors;
+      questionsRef.current = caseQuestions;
+      causeChallengesRef.current = caseCauses;
+      peremptoryStrikesRef.current = caseStrikes;
       setJurors(caseJurors);
       setQuestions(caseQuestions);
       setCauseChallenges(caseCauses);
       setPeremptoryStrikes(caseStrikes);
+
+      if (syncSession.getRole() === 'host') {
+        syncSession.sendMutation({
+          type: 'SNAPSHOT',
+          payload: {
+            activeCase: target,
+            jurors: caseJurors,
+            questions: caseQuestions,
+            causeChallenges: caseCauses,
+            peremptoryStrikes: caseStrikes,
+            activeQuestionId: null,
+          },
+        });
+      }
     }
   };
 
@@ -558,11 +779,13 @@ export const CaseProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   const updateActiveCase = async (updates: Partial<Case>) => {
-    if (!activeCase) return;
-    const updated = { ...activeCase, ...updates, updatedAt: Date.now() };
+    const current = activeCaseRef.current;
+    if (!current) return;
+    const updated = { ...current, ...updates, updatedAt: Date.now() };
+    activeCaseRef.current = updated;
     await db.cases.put(updated);
     setActiveCase(updated);
-    setCases(prev => prev.map(c => c.id === updated.id ? updated : c));
+    setCases(prev => prev.map(c => (c.id === updated.id ? updated : c)));
     syncSession.sendMutation({ type: 'UPDATE_CASE', updates });
   };
 
@@ -586,70 +809,77 @@ export const CaseProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   const addJurors = async (newJurors: Juror[]) => {
-    if (!activeCase) return;
+    if (!activeCaseRef.current || newJurors.length === 0) return;
     await db.jurors.bulkPut(newJurors);
-    setJurors(prev => {
-      const existingIds = new Set(newJurors.map(j => j.id));
-      return [...prev.filter(j => !existingIds.has(j.id)), ...newJurors];
-    });
+    const existingIds = new Set(newJurors.map(j => j.id));
+    const next = [...jurorsRef.current.filter(j => !existingIds.has(j.id)), ...newJurors];
+    jurorsRef.current = next;
+    setJurors(next);
+    syncSession.sendMutation({ type: 'ADD_JURORS', jurors: newJurors });
+    setLastSyncActivity(Date.now());
   };
 
   const updateJuror = async (jurorId: string, updates: Partial<Juror>) => {
-    let updated: Juror | null = null;
-    setJurors(prev => {
-      const existing = prev.find(j => j.id === jurorId);
-      if (!existing) return prev;
-      updated = { ...existing, ...updates, updatedAt: Date.now() };
-      return prev.map(j => (j.id === jurorId ? updated! : j));
-    });
-    if (updated) {
-      await db.jurors.put(updated);
-      syncSession.sendMutation({ type: 'UPDATE_JUROR', jurorId, updates });
-      setLastSyncActivity(Date.now());
-    }
+    const existing = jurorsRef.current.find(j => j.id === jurorId);
+    if (!existing) return;
+    const updated: Juror = { ...existing, ...updates, updatedAt: Date.now() };
+    const next = jurorsRef.current.map(j => (j.id === jurorId ? updated : j));
+    jurorsRef.current = next;
+    setJurors(next);
+    await db.jurors.put(updated);
+    syncSession.sendMutation({ type: 'UPDATE_JUROR', jurorId, updates });
+    setLastSyncActivity(Date.now());
   };
 
   const deleteJuror = async (jurorId: string) => {
     pushSnapshot();
     await db.jurors.delete(jurorId).catch(() => {});
-    setJurors(prev => prev.filter(j => j.id !== jurorId));
+    const nextJurors = jurorsRef.current.filter(j => j.id !== jurorId);
+    jurorsRef.current = nextJurors;
+    setJurors(nextJurors);
     if (selectedJurorId === jurorId) {
       setSelectedJurorId(null);
     }
-    // Clean up galleryOrder if juror was in it
-    if (activeCase?.galleryOrder && activeCase.galleryOrder.includes(jurorId)) {
-      const updatedGallery = activeCase.galleryOrder.map(id => id === jurorId ? null : id);
+    if (activeCaseRef.current?.galleryOrder?.includes(jurorId)) {
+      const updatedGallery = activeCaseRef.current.galleryOrder.map(id => (id === jurorId ? null : id));
       await updateActiveCase({ galleryOrder: updatedGallery });
     }
     await db.peremptoryStrikes.where('jurorId').equals(jurorId).delete().catch(() => {});
     await db.causeChallenges.where('jurorId').equals(jurorId).delete().catch(() => {});
-    setPeremptoryStrikes(prev => prev.filter(s => s.jurorId !== jurorId));
-    setCauseChallenges(prev => prev.filter(c => c.jurorId !== jurorId));
+    const nextStrikes = peremptoryStrikesRef.current.filter(s => s.jurorId !== jurorId);
+    const nextCauses = causeChallengesRef.current.filter(c => c.jurorId !== jurorId);
+    peremptoryStrikesRef.current = nextStrikes;
+    causeChallengesRef.current = nextCauses;
+    setPeremptoryStrikes(nextStrikes);
+    setCauseChallenges(nextCauses);
 
     syncSession.sendMutation({ type: 'DELETE_JUROR', jurorId });
     setLastSyncActivity(Date.now());
   };
 
   const assignSeat = async (jurorId: string, seatNumber: number, isAlternate = false) => {
-    pushSnapshot();
-    // If another juror occupies this seat, swap or unseat
-    const occupant = jurors.find(j => j.seatNumber === seatNumber && j.isAlternate === isAlternate);
-    const target = jurors.find(j => j.id === jurorId);
+    const currentJurors = jurorsRef.current;
+    const target = currentJurors.find(j => j.id === jurorId);
     if (!target) return;
+    pushSnapshot();
 
+    const occupant = currentJurors.find(
+      j => j.seatNumber === seatNumber && Boolean(j.isAlternate) === Boolean(isAlternate)
+    );
     const oldSeat = target.seatNumber;
     const oldAlt = target.isAlternate;
+    const now = Date.now();
 
     const toUpdate: Juror[] = [];
 
     if (occupant && occupant.id !== target.id) {
-      // Swap seats if target had a seat, or unseat occupant
       if (oldSeat !== undefined) {
         toUpdate.push({
           ...occupant,
           seatNumber: oldSeat,
           isAlternate: oldAlt,
-          updatedAt: Date.now()
+          status: oldAlt ? 'alternate' : 'seated',
+          updatedAt: now,
         });
       } else {
         toUpdate.push({
@@ -657,7 +887,7 @@ export const CaseProvider: React.FC<{ children: React.ReactNode }> = ({ children
           seatNumber: undefined,
           isAlternate: false,
           status: occupant.status === 'seated' || occupant.status === 'alternate' ? 'active' : occupant.status,
-          updatedAt: Date.now()
+          updatedAt: now,
         });
       }
     }
@@ -667,160 +897,16 @@ export const CaseProvider: React.FC<{ children: React.ReactNode }> = ({ children
       seatNumber,
       isAlternate,
       status: isAlternate ? 'alternate' : 'seated',
-      updatedAt: Date.now()
+      updatedAt: now,
     });
 
+    const map = new Map(toUpdate.map(u => [u.id, u]));
+    const next = currentJurors.map(j => map.get(j.id) || j);
+    jurorsRef.current = next;
+    setJurors(next);
     await db.jurors.bulkPut(toUpdate);
-    setJurors(prev => {
-      const map = new Map(toUpdate.map(u => [u.id, u]));
-      return prev.map(j => map.get(j.id) || j);
-    });
-    syncSession.sendMutation({ type: 'ASSIGN_SEAT', jurorId, seatNumber, isAlternate });
-  };
-
-  const unseatJuror = async (jurorId: string) => {
-    pushSnapshot();
-    const juror = jurors.find(j => j.id === jurorId);
-    if (!juror) return;
-    const oldSeatNumber = juror.seatNumber;
-    const oldIsAlternate = juror.isAlternate;
-
-    const updated: Juror = {
-      ...juror,
-      seatNumber: undefined,
-      isAlternate: false,
-      status: juror.status === 'seated' || juror.status === 'alternate' ? 'active' : juror.status,
-      updatedAt: Date.now()
-    };
-
-    if (activeCase?.autoFillPanel && oldSeatNumber !== undefined) {
-      await shiftAndPullReplacement(oldSeatNumber, jurorId, oldIsAlternate, updated);
-    } else {
-      await db.jurors.put(updated);
-      setJurors(prev => prev.map(j => j.id === jurorId ? updated : j));
-    }
-    syncSession.sendMutation({ type: 'UNSEAT_JUROR', jurorId });
-  };
-
-  const setJurorRating = async (jurorId: string, rating: number) => {
-    pushSnapshot();
-    await updateJuror(jurorId, { rating });
-  };
-
-  const addQuestion = async (text: string, category = 'General') => {
-    if (!activeCase) throw new Error('No active case');
-    const newQ: Question = {
-      id: `q-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
-      caseId: activeCase.id,
-      text,
-      category,
-      order: questions.length + 1,
-      createdAt: Date.now(),
-    };
-    await db.questions.add(newQ);
-    setQuestions(prev => [...prev, newQ]);
-    return newQ;
-  };
-
-  const updateQuestion = async (questionId: string, updates: Partial<Question>) => {
-    const existing = questions.find(q => q.id === questionId);
-    if (!existing) return;
-    const updated = { ...existing, ...updates };
-    await db.questions.put(updated);
-    setQuestions(prev => prev.map(q => q.id === questionId ? updated : q));
-  };
-
-  const deleteQuestion = async (questionId: string) => {
-    await db.questions.delete(questionId);
-    setQuestions(prev => prev.filter(q => q.id !== questionId));
-    if (activeQuestionId === questionId) {
-      setActiveQuestionId(null);
-    }
-  };
-
-  const toggleJurorResponse = async (jurorId: string, questionId: string) => {
-    let updatedJuror: Juror | null = null;
-    setJurors(prev => {
-      const juror = prev.find(j => j.id === jurorId);
-      if (!juror) return prev;
-      
-      const existing = juror.responses?.[questionId]?.answeredYes;
-      const existingNote = juror.responses?.[questionId]?.note;
-      const newResponses = {
-        ...(juror.responses || {}),
-        [questionId]: {
-          answeredYes: !existing,
-          note: existingNote,
-        }
-      };
-      
-      updatedJuror = {
-        ...juror,
-        responses: newResponses,
-        updatedAt: Date.now(),
-      };
-      return prev.map(j => (j.id === jurorId ? updatedJuror! : j));
-    });
-
-    if (updatedJuror) {
-      await db.jurors.put(updatedJuror);
-      syncSession.sendMutation({ type: 'TOGGLE_RESPONSE', jurorId, questionId });
-      setLastSyncActivity(Date.now());
-    }
-  };
-
-  const recordPeremptoryStrike = async (
-    jurorId: string,
-    side: 'plaintiff_prosecution' | 'defense',
-    notes?: string
-  ) => {
-    if (!activeCase) return;
-    const juror = jurors.find(j => j.id === jurorId);
-    if (!juror) return;
-
-    pushSnapshot();
-
-    const oldSeatNumber = juror.seatNumber;
-    const oldIsAlternate = juror.isAlternate;
-
-    // Calculate round for this side (supports supplemental / extra strikes granted by court)
-    const priorStrikesForSide = peremptoryStrikes.filter(s => s.side === side).length;
-    const round = priorStrikesForSide + 1;
-
-    const strikeAction: PeremptoryStrikeAction = {
-      id: `strike-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
-      caseId: activeCase.id,
-      jurorId,
-      jurorNumber: juror.jurorNumber,
-      jurorName: juror.fullName,
-      side,
-      round,
-      timestamp: Date.now(),
-      notes,
-    };
-
-    await db.peremptoryStrikes.add(strikeAction);
-    setPeremptoryStrikes(prev => [strikeAction, ...prev]);
-
-    // Update juror status and remove from seat
-    const newStatus = side === 'plaintiff_prosecution' ? 'struck_plaintiff' : 'struck_defense';
-    const struckUpdate: Juror = {
-      ...juror,
-      status: newStatus,
-      statusNotes: `Peremptory Strike Round ${round} (${side === 'plaintiff_prosecution' ? 'Plaintiff/Pros' : 'Defense'})`,
-      seatNumber: undefined,
-      isAlternate: false,
-      updatedAt: Date.now(),
-    };
-
-    // If autoFillPanel is enabled and the struck juror occupied a panel/alternate seat:
-    if (activeCase.autoFillPanel && oldSeatNumber !== undefined) {
-      await shiftAndPullReplacement(oldSeatNumber, jurorId, oldIsAlternate, struckUpdate);
-    } else {
-      await db.jurors.put(struckUpdate);
-      setJurors(prev => prev.map(j => j.id === jurorId ? struckUpdate : j));
-    }
-    syncSession.sendMutation({ type: 'RECORD_STRIKE', strike: strikeAction });
+    syncSession.sendMutation({ type: 'BATCH_JUROR_UPDATE', jurors: toUpdate });
+    setLastSyncActivity(now);
   };
 
   const shiftAndPullReplacement = async (
@@ -829,9 +915,12 @@ export const CaseProvider: React.FC<{ children: React.ReactNode }> = ({ children
     isAlternateVacated = false,
     primaryUpdate?: Juror
   ) => {
-    if (!activeCase) return;
-    const boxSize = activeCase.boxSize || 6;
-    const alternateCount = activeCase.alternateCount || 1;
+    const currentCase = activeCaseRef.current;
+    if (!currentCase) return;
+    const currentJurors = jurorsRef.current;
+    const boxSize = currentCase.boxSize || 6;
+    const alternateCount = currentCase.alternateCount ?? 1;
+    const now = Date.now();
 
     const updates: Juror[] = [];
     if (primaryUpdate) {
@@ -839,15 +928,15 @@ export const CaseProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
     const handledIds = new Set<string>([excludedJurorId]);
 
-    // Pool candidate finder helper
+    // Pool candidate finder: strictly excludes struck, cause_granted, AND hardship-dismissed jurors!
     const findPoolCandidate = (): Juror | undefined => {
-      return jurors
-        .filter(j =>
-          !handledIds.has(j.id) &&
-          !j.status.startsWith('struck_') &&
-          j.status !== 'cause_granted' &&
-          j.seatNumber === undefined &&
-          !updates.some(u => u.id === j.id)
+      return currentJurors
+        .filter(
+          j =>
+            !handledIds.has(j.id) &&
+            !isJurorEliminated(j.status) &&
+            j.seatNumber === undefined &&
+            !updates.some(u => u.id === j.id)
         )
         .sort((a, b) => {
           const numA = parseInt(a.jurorNumber, 10);
@@ -858,9 +947,14 @@ export const CaseProvider: React.FC<{ children: React.ReactNode }> = ({ children
     };
 
     if (!isAlternateVacated) {
-      // 1. Regular panel jurors seated AFTER the eliminated juror shift over one spot!
-      const remainingPanelJurors = jurors
-        .filter(j => j.id !== excludedJurorId && j.seatNumber !== undefined && !j.isAlternate)
+      const remainingPanelJurors = currentJurors
+        .filter(
+          j =>
+            j.id !== excludedJurorId &&
+            j.seatNumber !== undefined &&
+            !j.isAlternate &&
+            !isJurorEliminated(j.status)
+        )
         .sort((a, b) => (a.seatNumber || 0) - (b.seatNumber || 0));
 
       remainingPanelJurors.forEach(j => {
@@ -868,46 +962,47 @@ export const CaseProvider: React.FC<{ children: React.ReactNode }> = ({ children
           updates.push({
             ...j,
             seatNumber: j.seatNumber - 1,
-            updatedAt: Date.now(),
+            updatedAt: now,
           });
           handledIds.add(j.id);
         }
       });
 
-      // The open regular panel seat to fill (at the end of the panel)
       const endPanelSeatNumber = Math.min(boxSize, remainingPanelJurors.length + 1);
 
-      // 2. Check if we have seated alternates available to promote into the regular panel
-      const seatedAlternates = jurors
-        .filter(j => j.id !== excludedJurorId && j.seatNumber !== undefined && j.isAlternate)
+      const seatedAlternates = currentJurors
+        .filter(
+          j =>
+            j.id !== excludedJurorId &&
+            j.seatNumber !== undefined &&
+            j.isAlternate &&
+            !isJurorEliminated(j.status)
+        )
         .sort((a, b) => (a.seatNumber || 0) - (b.seatNumber || 0));
 
       if (seatedAlternates.length > 0) {
-        // First alternate promotes into the panel!
         const promotedAlt = seatedAlternates[0];
         updates.push({
           ...promotedAlt,
           seatNumber: endPanelSeatNumber,
           isAlternate: false,
           status: 'seated',
-          updatedAt: Date.now(),
+          updatedAt: now,
         });
         handledIds.add(promotedAlt.id);
 
-        // Remaining alternates (Alt 2, Alt 3, ...) shift down by 1 spot
         for (let i = 1; i < seatedAlternates.length; i++) {
           const alt = seatedAlternates[i];
           updates.push({
             ...alt,
-            seatNumber: (alt.seatNumber || (i + 1)) - 1,
+            seatNumber: (alt.seatNumber || i + 1) - 1,
             isAlternate: true,
             status: 'alternate',
-            updatedAt: Date.now(),
+            updatedAt: now,
           });
           handledIds.add(alt.id);
         }
 
-        // Fill the vacated alternate seat from the pool
         const openAltSeat = seatedAlternates.length;
         if (openAltSeat <= alternateCount) {
           const candidate = findPoolCandidate();
@@ -917,13 +1012,12 @@ export const CaseProvider: React.FC<{ children: React.ReactNode }> = ({ children
               seatNumber: openAltSeat,
               isAlternate: true,
               status: 'alternate',
-              updatedAt: Date.now(),
+              updatedAt: now,
             });
             handledIds.add(candidate.id);
           }
         }
       } else {
-        // No alternates seated: pull directly from pool into the regular panel
         const candidate = findPoolCandidate();
         if (candidate) {
           updates.push({
@@ -931,15 +1025,20 @@ export const CaseProvider: React.FC<{ children: React.ReactNode }> = ({ children
             seatNumber: endPanelSeatNumber,
             isAlternate: false,
             status: 'seated',
-            updatedAt: Date.now(),
+            updatedAt: now,
           });
           handledIds.add(candidate.id);
         }
       }
     } else {
-      // An alternate was struck: shift remaining alternates with seatNumber > vacatedSeat
-      const seatedAlternates = jurors
-        .filter(j => j.id !== excludedJurorId && j.seatNumber !== undefined && j.isAlternate)
+      const seatedAlternates = currentJurors
+        .filter(
+          j =>
+            j.id !== excludedJurorId &&
+            j.seatNumber !== undefined &&
+            j.isAlternate &&
+            !isJurorEliminated(j.status)
+        )
         .sort((a, b) => (a.seatNumber || 0) - (b.seatNumber || 0));
 
       seatedAlternates.forEach(alt => {
@@ -947,67 +1046,291 @@ export const CaseProvider: React.FC<{ children: React.ReactNode }> = ({ children
           updates.push({
             ...alt,
             seatNumber: alt.seatNumber - 1,
-            updatedAt: Date.now(),
+            updatedAt: now,
           });
           handledIds.add(alt.id);
         }
       });
 
-      // Fill open alternate seat from the pool
       const openAltSeat = Math.min(alternateCount, seatedAlternates.length + 1);
-      const candidate = findPoolCandidate();
-      if (candidate) {
-        updates.push({
-          ...candidate,
-          seatNumber: openAltSeat,
-          isAlternate: true,
-          status: 'alternate',
-          updatedAt: Date.now(),
-        });
-        handledIds.add(candidate.id);
+      if (openAltSeat > 0) {
+        const candidate = findPoolCandidate();
+        if (candidate) {
+          updates.push({
+            ...candidate,
+            seatNumber: openAltSeat,
+            isAlternate: true,
+            status: 'alternate',
+            updatedAt: now,
+          });
+          handledIds.add(candidate.id);
+        }
       }
     }
 
     if (updates.length > 0) {
+      const updateMap = new Map(updates.map(u => [u.id, u]));
+      const next = currentJurors.map(j => updateMap.get(j.id) || j);
+      jurorsRef.current = next;
+      setJurors(next);
       await db.jurors.bulkPut(updates);
-      setJurors(prev => {
-        const updateMap = new Map(updates.map(u => [u.id, u]));
-        return prev.map(j => updateMap.get(j.id) || j);
-      });
       syncSession.sendMutation({ type: 'BATCH_JUROR_UPDATE', jurors: updates });
     }
+  };
+
+  const unseatJuror = async (jurorId: string) => {
+    const juror = jurorsRef.current.find(j => j.id === jurorId);
+    if (!juror) return;
+    pushSnapshot();
+    const oldSeatNumber = juror.seatNumber;
+    const oldIsAlternate = juror.isAlternate;
+
+    const updated: Juror = {
+      ...juror,
+      seatNumber: undefined,
+      isAlternate: false,
+      status: juror.status === 'seated' || juror.status === 'alternate' ? 'active' : juror.status,
+      updatedAt: Date.now(),
+    };
+
+    if (activeCaseRef.current?.autoFillPanel && oldSeatNumber !== undefined) {
+      await shiftAndPullReplacement(oldSeatNumber, jurorId, oldIsAlternate, updated);
+    } else {
+      const next = jurorsRef.current.map(j => (j.id === jurorId ? updated : j));
+      jurorsRef.current = next;
+      setJurors(next);
+      await db.jurors.put(updated);
+      syncSession.sendMutation({ type: 'BATCH_JUROR_UPDATE', jurors: [updated] });
+    }
+  };
+
+  const dismissJuror = async (jurorId: string, reason?: string) => {
+    const currentCase = activeCaseRef.current;
+    const juror = jurorsRef.current.find(j => j.id === jurorId);
+    if (!currentCase || !juror) return;
+
+    pushSnapshot();
+    const oldSeatNumber = juror.seatNumber;
+    const oldIsAlternate = juror.isAlternate;
+
+    const dismissedUpdate: Juror = {
+      ...juror,
+      status: 'dismissed',
+      statusNotes: reason?.trim()
+        ? `Excused by Court: ${reason.trim()}`
+        : 'Excused by Court (Hardship / Statutory Exemption)',
+      seatNumber: undefined,
+      isAlternate: false,
+      updatedAt: Date.now(),
+    };
+
+    if (currentCase.autoFillPanel && oldSeatNumber !== undefined) {
+      await shiftAndPullReplacement(oldSeatNumber, jurorId, oldIsAlternate, dismissedUpdate);
+    } else {
+      const next = jurorsRef.current.map(j => (j.id === jurorId ? dismissedUpdate : j));
+      jurorsRef.current = next;
+      setJurors(next);
+      await db.jurors.put(dismissedUpdate);
+      syncSession.sendMutation({ type: 'BATCH_JUROR_UPDATE', jurors: [dismissedUpdate] });
+    }
+    setLastSyncActivity(Date.now());
+  };
+
+  const setJurorRating = async (jurorId: string, rating: number) => {
+    pushSnapshot();
+    await updateJuror(jurorId, { rating });
+  };
+
+  const addQuestion = async (text: string, category = 'General') => {
+    if (!activeCaseRef.current) throw new Error('No active case');
+    const newQ: Question = {
+      id: `q-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+      caseId: activeCaseRef.current.id,
+      text,
+      category,
+      order: questionsRef.current.length + 1,
+      createdAt: Date.now(),
+    };
+    await db.questions.add(newQ);
+    const next = [...questionsRef.current, newQ];
+    questionsRef.current = next;
+    setQuestions(next);
+    syncSession.sendMutation({ type: 'ADD_QUESTION', question: newQ });
+    return newQ;
+  };
+
+  const updateQuestion = async (questionId: string, updates: Partial<Question>) => {
+    const existing = questionsRef.current.find(q => q.id === questionId);
+    if (!existing) return;
+    const updated = { ...existing, ...updates };
+    await db.questions.put(updated);
+    const next = questionsRef.current.map(q => (q.id === questionId ? updated : q));
+    questionsRef.current = next;
+    setQuestions(next);
+    syncSession.sendMutation({ type: 'UPDATE_QUESTION', questionId, updates });
+  };
+
+  const deleteQuestion = async (questionId: string) => {
+    await db.questions.delete(questionId);
+    const next = questionsRef.current.filter(q => q.id !== questionId);
+    questionsRef.current = next;
+    setQuestions(next);
+    syncSession.sendMutation({ type: 'DELETE_QUESTION', questionId });
+    if (activeQuestionIdRef.current === questionId) {
+      setActiveQuestionId(null);
+    }
+  };
+
+  const toggleJurorResponse = async (jurorId: string, questionId: string) => {
+    const juror = jurorsRef.current.find(j => j.id === jurorId);
+    if (!juror) return;
+
+    const existing = Boolean(juror.responses?.[questionId]?.answeredYes);
+    const existingNote = juror.responses?.[questionId]?.note;
+    const nextResponse = {
+      answeredYes: !existing,
+      note: existingNote,
+    };
+
+    const updatedJuror: Juror = {
+      ...juror,
+      responses: {
+        ...(juror.responses || {}),
+        [questionId]: nextResponse,
+      },
+      updatedAt: Date.now(),
+    };
+
+    const next = jurorsRef.current.map(j => (j.id === jurorId ? updatedJuror : j));
+    jurorsRef.current = next;
+    setJurors(next);
+    await db.jurors.put(updatedJuror);
+    syncSession.sendMutation({
+      type: 'SET_RESPONSE',
+      jurorId,
+      questionId,
+      response: nextResponse,
+    });
+    setLastSyncActivity(Date.now());
+  };
+
+  const recordPeremptoryStrike = async (
+    jurorId: string,
+    side: 'plaintiff_prosecution' | 'defense',
+    notes?: string
+  ) => {
+    const currentCase = activeCaseRef.current;
+    const juror = jurorsRef.current.find(j => j.id === jurorId);
+    if (!currentCase || !juror) return;
+
+    pushSnapshot();
+
+    const oldSeatNumber = juror.seatNumber;
+    const oldIsAlternate = Boolean(juror.isAlternate);
+
+    const priorStrikesForSide = peremptoryStrikesRef.current.filter(
+      s => s.side === side && Boolean(s.isAlternateStrike) === oldIsAlternate
+    ).length;
+    const round = priorStrikesForSide + 1;
+
+    const partyLabel =
+      side === 'plaintiff_prosecution'
+        ? currentCase.caseType === 'criminal'
+          ? 'Prosecution'
+          : 'Plaintiff'
+        : 'Defense';
+
+    const strikeAction: PeremptoryStrikeAction = {
+      id: `strike-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+      caseId: currentCase.id,
+      jurorId,
+      jurorNumber: juror.jurorNumber,
+      jurorName: juror.fullName,
+      side,
+      round,
+      isAlternateStrike: oldIsAlternate || undefined,
+      author: peerDisplayName || undefined,
+      timestamp: Date.now(),
+      notes,
+    };
+
+    await db.peremptoryStrikes.add(strikeAction);
+    const nextStrikes = [strikeAction, ...peremptoryStrikesRef.current];
+    peremptoryStrikesRef.current = nextStrikes;
+    setPeremptoryStrikes(nextStrikes);
+
+    const newStatus = side === 'plaintiff_prosecution' ? 'struck_plaintiff' : 'struck_defense';
+    const struckUpdate: Juror = {
+      ...juror,
+      status: newStatus,
+      statusNotes: `${oldIsAlternate ? 'Alternate ' : ''}Peremptory Strike Round ${round} (${partyLabel})`,
+      seatNumber: undefined,
+      isAlternate: false,
+      updatedAt: Date.now(),
+    };
+
+    if (currentCase.autoFillPanel && oldSeatNumber !== undefined) {
+      await shiftAndPullReplacement(oldSeatNumber, jurorId, oldIsAlternate, struckUpdate);
+    } else {
+      const next = jurorsRef.current.map(j => (j.id === jurorId ? struckUpdate : j));
+      jurorsRef.current = next;
+      setJurors(next);
+      await db.jurors.put(struckUpdate);
+      syncSession.sendMutation({ type: 'BATCH_JUROR_UPDATE', jurors: [struckUpdate] });
+    }
+    syncSession.sendMutation({ type: 'RECORD_STRIKE', strike: strikeAction });
+    setLastSyncActivity(Date.now());
   };
 
   const recordCauseChallenge = async (
     jurorId: string,
     grounds: string,
     ruling: 'pending' | 'granted' | 'denied',
-    comment?: string
+    comment?: string,
+    raisedBy: 'our_side' | 'opponent' = 'our_side'
   ) => {
-    if (!activeCase) return;
-    const juror = jurors.find(j => j.id === jurorId);
-    if (!juror) return;
+    const currentCase = activeCaseRef.current;
+    const juror = jurorsRef.current.find(j => j.id === jurorId);
+    if (!currentCase || !juror) return;
 
     pushSnapshot();
 
     const oldSeatNumber = juror.seatNumber;
-    const oldIsAlternate = juror.isAlternate;
+    const oldIsAlternate = Boolean(juror.isAlternate);
 
-    const cause: CauseChallenge = {
-      id: `cause-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
-      caseId: activeCase.id,
-      jurorId,
-      jurorNumber: juror.jurorNumber,
-      jurorName: juror.fullName,
-      raisedBy: 'our_side',
-      grounds,
-      ruling,
-      judgeComment: comment,
-      timestamp: Date.now(),
-    };
+    // Update existing pending cause challenge for this juror if one exists
+    const existingPending = causeChallengesRef.current.find(
+      c => c.jurorId === jurorId && c.ruling === 'pending'
+    );
 
-    await db.causeChallenges.add(cause);
-    setCauseChallenges(prev => [cause, ...prev]);
+    const cause: CauseChallenge = existingPending
+      ? {
+          ...existingPending,
+          raisedBy,
+          grounds,
+          ruling,
+          judgeComment: comment ?? existingPending.judgeComment,
+          timestamp: Date.now(),
+        }
+      : {
+          id: `cause-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+          caseId: currentCase.id,
+          jurorId,
+          jurorNumber: juror.jurorNumber,
+          jurorName: juror.fullName,
+          raisedBy,
+          grounds,
+          ruling,
+          judgeComment: comment,
+          timestamp: Date.now(),
+        };
+
+    await db.causeChallenges.put(cause);
+    const nextCauses = existingPending
+      ? causeChallengesRef.current.map(c => (c.id === cause.id ? cause : c))
+      : [cause, ...causeChallengesRef.current];
+    causeChallengesRef.current = nextCauses;
+    setCauseChallenges(nextCauses);
 
     let newStatus = juror.status;
     let seatNumber = juror.seatNumber;
@@ -1024,98 +1347,138 @@ export const CaseProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const causeUpdate: Juror = {
       ...juror,
       status: newStatus,
-      statusNotes: `Cause Challenge: ${grounds} (${ruling.toUpperCase()})`,
+      statusNotes: `Cause Challenge (${raisedBy === 'our_side' ? 'Our Side' : 'Opponent'}): ${grounds} (${ruling.toUpperCase()})`,
       seatNumber,
       isAlternate,
       updatedAt: Date.now(),
     };
 
-    // If cause was granted and autoFillPanel is enabled, shift panel jurors and pull replacement at end
-    if (ruling === 'granted' && activeCase.autoFillPanel && oldSeatNumber !== undefined) {
+    if (ruling === 'granted' && currentCase.autoFillPanel && oldSeatNumber !== undefined) {
       await shiftAndPullReplacement(oldSeatNumber, jurorId, oldIsAlternate, causeUpdate);
     } else {
+      const next = jurorsRef.current.map(j => (j.id === jurorId ? causeUpdate : j));
+      jurorsRef.current = next;
+      setJurors(next);
       await db.jurors.put(causeUpdate);
-      setJurors(prev => prev.map(j => j.id === jurorId ? causeUpdate : j));
+      syncSession.sendMutation({ type: 'BATCH_JUROR_UPDATE', jurors: [causeUpdate] });
     }
     syncSession.sendMutation({ type: 'RECORD_CAUSE', challenge: cause });
+    setLastSyncActivity(Date.now());
   };
 
   const revertStrike = async (jurorId: string) => {
     pushSnapshot();
 
-    // Delete any peremptory strikes or cause challenges for this juror
     await db.peremptoryStrikes.where('jurorId').equals(jurorId).delete();
     await db.causeChallenges.where('jurorId').equals(jurorId).delete();
 
-    setPeremptoryStrikes(prev => prev.filter(s => s.jurorId !== jurorId));
-    setCauseChallenges(prev => prev.filter(c => c.jurorId !== jurorId));
+    const nextStrikes = peremptoryStrikesRef.current.filter(s => s.jurorId !== jurorId);
+    const nextCauses = causeChallengesRef.current.filter(c => c.jurorId !== jurorId);
+    peremptoryStrikesRef.current = nextStrikes;
+    causeChallengesRef.current = nextCauses;
+    setPeremptoryStrikes(nextStrikes);
+    setCauseChallenges(nextCauses);
+
+    const existing = jurorsRef.current.find(j => j.id === jurorId);
+    const restoredStatus =
+      existing?.seatNumber !== undefined
+        ? existing.isAlternate
+          ? ('alternate' as const)
+          : ('seated' as const)
+        : ('active' as const);
 
     await updateJuror(jurorId, {
-      status: 'active',
+      status: restoredStatus,
       statusNotes: undefined,
     });
     syncSession.sendMutation({ type: 'REVERT_STRIKE', jurorId });
   };
 
   // E2EE Sync Session & Whisper Controls
-  const startHostingSync = async (): Promise<string> => {
+  const startHostingSync = async (displayName?: string): Promise<string> => {
+    if (displayName !== undefined) {
+      setPeerDisplayName(displayName);
+    }
     const pin = generatePin();
     setSyncPin(pin);
     setSyncRole('host');
-    await syncSession.startHosting(pin);
+    await syncSession.startHosting(pin, displayName ?? peerDisplayName);
     return pin;
   };
 
-  const joinSyncSession = async (pin: string, requestedRole: 'second_chair' | 'podium' = 'second_chair'): Promise<void> => {
-    if (activeCase?.id && !priorCaseIdRef.current) {
-      priorCaseIdRef.current = activeCase.id;
+  const joinSyncSession = async (
+    pin: string,
+    requestedRole: 'second_chair' | 'podium' = 'second_chair',
+    displayName?: string
+  ): Promise<void> => {
+    if (displayName !== undefined) {
+      setPeerDisplayName(displayName);
+    }
+    if (activeCaseRef.current?.id && !priorCaseIdRef.current) {
+      priorCaseIdRef.current = activeCaseRef.current.id;
     }
     setSyncPin(pin);
     setSyncRole(requestedRole);
+    try {
+      localStorage.setItem('empanel_viewer_role', requestedRole);
+    } catch (e) {}
     await saveViewerPin(pin);
-    await syncSession.joinSession(pin, requestedRole);
-    if (requestedRole === 'podium') {
-      setViewMode('podium');
-    } else {
-      setViewMode('table');
-    }
+    await syncSession.joinSession(pin, requestedRole, displayName ?? peerDisplayName);
+    setViewMode(requestedRole === 'podium' ? 'podium' : 'table');
   };
 
   const changeSyncRole = async (newRole: 'second_chair' | 'podium'): Promise<void> => {
     setSyncRole(newRole);
-    if (newRole === 'podium') {
-      setViewMode('podium');
-    } else {
-      setViewMode('table');
-    }
+    try {
+      localStorage.setItem('empanel_viewer_role', newRole);
+    } catch (e) {}
+    setViewMode(newRole === 'podium' ? 'podium' : 'table');
     await syncSession.setRole(newRole);
   };
 
   const resolveSessionEnded = async (keepLocalCopy: boolean): Promise<void> => {
     setSessionEndedPrompt(false);
     clearSavedViewerPin().catch(() => {});
+    try {
+      localStorage.removeItem('empanel_viewer_role');
+    } catch (e) {}
     syncSession.cleanup();
     setSyncPin(null);
     setSyncRole(null);
     setConnectedPeers([]);
     setSyncStatus('idle');
+    setViewMode('table');
 
-    if (!keepLocalCopy && priorCaseIdRef.current) {
-      const priorId = priorCaseIdRef.current;
-      priorCaseIdRef.current = null;
+    const syncedId = syncedCaseIdRef.current;
+    const priorId = priorCaseIdRef.current;
+    syncedCaseIdRef.current = null;
+    priorCaseIdRef.current = null;
+
+    if (!keepLocalCopy && syncedId && syncedId !== priorId) {
+      await Promise.all([
+        db.cases.delete(syncedId),
+        db.jurors.where('caseId').equals(syncedId).delete(),
+        db.questions.where('caseId').equals(syncedId).delete(),
+        db.causeChallenges.where('caseId').equals(syncedId).delete(),
+        db.peremptoryStrikes.where('caseId').equals(syncedId).delete(),
+      ]).catch(() => {});
+      await refreshData();
+    }
+
+    if (!keepLocalCopy && priorId) {
       await switchCase(priorId);
-    } else {
-      priorCaseIdRef.current = null;
     }
   };
 
   const burnSyncRoom = () => {
-    // Deprecated alias for disconnectSync
     disconnectSync();
   };
 
   const disconnectSync = () => {
     clearSavedViewerPin().catch(() => {});
+    try {
+      localStorage.removeItem('empanel_viewer_role');
+    } catch (e) {}
     syncSession.disconnect();
     setSyncPin(null);
     setSyncRole(null);
@@ -1127,8 +1490,7 @@ export const CaseProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const sendWhisper = async (text: string, priority: 'normal' | 'urgent' = 'normal') => {
     const w = await syncSession.sendWhisper(text, priority);
     if (w) {
-      setWhispers(prev => [w, ...prev]);
-      setActiveWhisper(w);
+      setWhispers(prev => (prev.some(existing => existing.id === w.id) ? prev : [w, ...prev]));
     }
     return w;
   };
@@ -1142,70 +1504,108 @@ export const CaseProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   const undo = async () => {
-    if (syncRole === 'second_chair' || syncRole === 'podium') return;
-    if (undoStack.length === 0 || !activeCase) return;
+    if (syncRole === 'podium' || syncRole === 'viewer') return;
+    if (undoStack.length === 0 || !activeCaseRef.current) return;
+    const targetCase = activeCaseRef.current;
     const previous = undoStack[undoStack.length - 1];
     const newUndo = undoStack.slice(0, -1);
 
     const currentSnapshot = {
-      jurors: JSON.parse(JSON.stringify(jurors)),
-      peremptoryStrikes: JSON.parse(JSON.stringify(peremptoryStrikes)),
-      causeChallenges: JSON.parse(JSON.stringify(causeChallenges)),
+      jurors: JSON.parse(JSON.stringify(jurorsRef.current)),
+      peremptoryStrikes: JSON.parse(JSON.stringify(peremptoryStrikesRef.current)),
+      causeChallenges: JSON.parse(JSON.stringify(causeChallengesRef.current)),
     };
     setRedoStack(prev => [...prev, currentSnapshot]);
     setUndoStack(newUndo);
 
-    await db.jurors.where('caseId').equals(activeCase.id).delete();
-    await db.jurors.bulkPut(previous.jurors);
-
-    await db.peremptoryStrikes.where('caseId').equals(activeCase.id).delete();
-    await db.peremptoryStrikes.bulkPut(previous.peremptoryStrikes);
-
-    await db.causeChallenges.where('caseId').equals(activeCase.id).delete();
-    await db.causeChallenges.bulkPut(previous.causeChallenges);
+    jurorsRef.current = previous.jurors;
+    peremptoryStrikesRef.current = previous.peremptoryStrikes;
+    causeChallengesRef.current = previous.causeChallenges;
 
     setJurors(previous.jurors);
     setPeremptoryStrikes(previous.peremptoryStrikes);
     setCauseChallenges(previous.causeChallenges);
+
+    await db.jurors.where('caseId').equals(targetCase.id).delete();
+    if (previous.jurors.length > 0) await db.jurors.bulkPut(previous.jurors);
+
+    await db.peremptoryStrikes.where('caseId').equals(targetCase.id).delete();
+    if (previous.peremptoryStrikes.length > 0) await db.peremptoryStrikes.bulkPut(previous.peremptoryStrikes);
+
+    await db.causeChallenges.where('caseId').equals(targetCase.id).delete();
+    if (previous.causeChallenges.length > 0) await db.causeChallenges.bulkPut(previous.causeChallenges);
+
+    syncSession.sendMutation({
+      type: 'SNAPSHOT',
+      payload: {
+        activeCase: targetCase,
+        jurors: previous.jurors,
+        questions: questionsRef.current,
+        causeChallenges: previous.causeChallenges,
+        peremptoryStrikes: previous.peremptoryStrikes,
+        activeQuestionId: activeQuestionIdRef.current,
+      },
+    });
+    setLastSyncActivity(Date.now());
   };
 
   const redo = async () => {
-    if (syncRole === 'second_chair' || syncRole === 'podium') return;
-    if (redoStack.length === 0 || !activeCase) return;
+    if (syncRole === 'podium' || syncRole === 'viewer') return;
+    if (redoStack.length === 0 || !activeCaseRef.current) return;
+    const targetCase = activeCaseRef.current;
     const next = redoStack[redoStack.length - 1];
     const newRedo = redoStack.slice(0, -1);
 
     const currentSnapshot = {
-      jurors: JSON.parse(JSON.stringify(jurors)),
-      peremptoryStrikes: JSON.parse(JSON.stringify(peremptoryStrikes)),
-      causeChallenges: JSON.parse(JSON.stringify(causeChallenges)),
+      jurors: JSON.parse(JSON.stringify(jurorsRef.current)),
+      peremptoryStrikes: JSON.parse(JSON.stringify(peremptoryStrikesRef.current)),
+      causeChallenges: JSON.parse(JSON.stringify(causeChallengesRef.current)),
     };
     setUndoStack(prev => [...prev, currentSnapshot]);
     setRedoStack(newRedo);
 
-    await db.jurors.where('caseId').equals(activeCase.id).delete();
-    await db.jurors.bulkPut(next.jurors);
-
-    await db.peremptoryStrikes.where('caseId').equals(activeCase.id).delete();
-    await db.peremptoryStrikes.bulkPut(next.peremptoryStrikes);
-
-    await db.causeChallenges.where('caseId').equals(activeCase.id).delete();
-    await db.causeChallenges.bulkPut(next.causeChallenges);
+    jurorsRef.current = next.jurors;
+    peremptoryStrikesRef.current = next.peremptoryStrikes;
+    causeChallengesRef.current = next.causeChallenges;
 
     setJurors(next.jurors);
     setPeremptoryStrikes(next.peremptoryStrikes);
     setCauseChallenges(next.causeChallenges);
+
+    await db.jurors.where('caseId').equals(targetCase.id).delete();
+    if (next.jurors.length > 0) await db.jurors.bulkPut(next.jurors);
+
+    await db.peremptoryStrikes.where('caseId').equals(targetCase.id).delete();
+    if (next.peremptoryStrikes.length > 0) await db.peremptoryStrikes.bulkPut(next.peremptoryStrikes);
+
+    await db.causeChallenges.where('caseId').equals(targetCase.id).delete();
+    if (next.causeChallenges.length > 0) await db.causeChallenges.bulkPut(next.causeChallenges);
+
+    syncSession.sendMutation({
+      type: 'SNAPSHOT',
+      payload: {
+        activeCase: targetCase,
+        jurors: next.jurors,
+        questions: questionsRef.current,
+        causeChallenges: next.causeChallenges,
+        peremptoryStrikes: next.peremptoryStrikes,
+        activeQuestionId: activeQuestionIdRef.current,
+      },
+    });
+    setLastSyncActivity(Date.now());
   };
 
   const prefillSequentialPanel = async (enableAutoFill = true) => {
-    if (!activeCase) return;
+    const currentCase = activeCaseRef.current;
+    if (!currentCase) return;
     pushSnapshot();
 
-    const boxSize = activeCase.boxSize || 12;
-    const alternateCount = activeCase.alternateCount || 2;
+    const boxSize = currentCase.boxSize || 12;
+    const alternateCount = currentCase.alternateCount ?? 2;
+    const now = Date.now();
 
-    const available = jurors
-      .filter(j => !j.status.startsWith('struck_') && j.status !== 'cause_granted')
+    const available = jurorsRef.current
+      .filter(j => !isJurorEliminated(j.status))
       .sort((a, b) => {
         const numA = parseInt(a.jurorNumber, 10);
         const numB = parseInt(b.jurorNumber, 10);
@@ -1213,7 +1613,7 @@ export const CaseProvider: React.FC<{ children: React.ReactNode }> = ({ children
         return a.jurorNumber.localeCompare(b.jurorNumber);
       });
 
-    const updatedJurors = jurors.map(j => {
+    const updatedJurors = jurorsRef.current.map(j => {
       const idx = available.findIndex(a => a.id === j.id);
       if (idx !== -1 && idx < boxSize) {
         return {
@@ -1221,7 +1621,7 @@ export const CaseProvider: React.FC<{ children: React.ReactNode }> = ({ children
           seatNumber: idx + 1,
           isAlternate: false,
           status: 'seated' as const,
-          updatedAt: Date.now(),
+          updatedAt: now,
         };
       }
       if (idx >= boxSize && idx < boxSize + alternateCount) {
@@ -1230,20 +1630,21 @@ export const CaseProvider: React.FC<{ children: React.ReactNode }> = ({ children
           seatNumber: idx - boxSize + 1,
           isAlternate: true,
           status: 'alternate' as const,
-          updatedAt: Date.now(),
+          updatedAt: now,
         };
       }
       return {
         ...j,
         seatNumber: undefined,
         isAlternate: false,
-        status: j.status === 'seated' || j.status === 'alternate' ? 'active' as const : j.status,
-        updatedAt: Date.now(),
+        status: j.status === 'seated' || j.status === 'alternate' ? ('active' as const) : j.status,
+        updatedAt: now,
       };
     });
 
-    await db.jurors.bulkPut(updatedJurors);
+    jurorsRef.current = updatedJurors;
     setJurors(updatedJurors);
+    await db.jurors.bulkPut(updatedJurors);
     syncSession.sendMutation({ type: 'BATCH_JUROR_UPDATE', jurors: updatedJurors });
 
     if (enableAutoFill !== undefined) {
@@ -1252,30 +1653,32 @@ export const CaseProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   const clearPanel = async () => {
-    if (!activeCase) return;
+    if (!activeCaseRef.current) return;
     pushSnapshot();
+    const now = Date.now();
 
-    const updatedJurors = jurors.map(j => {
+    const updatedJurors = jurorsRef.current.map(j => {
       if (j.seatNumber !== undefined) {
         return {
           ...j,
           seatNumber: undefined,
           isAlternate: false,
           status: j.status === 'seated' || j.status === 'alternate' ? ('active' as const) : j.status,
-          updatedAt: Date.now(),
+          updatedAt: now,
         };
       }
       return j;
     });
 
-    await db.jurors.bulkPut(updatedJurors);
+    jurorsRef.current = updatedJurors;
     setJurors(updatedJurors);
+    await db.jurors.bulkPut(updatedJurors);
     syncSession.sendMutation({ type: 'BATCH_JUROR_UPDATE', jurors: updatedJurors });
   };
 
   const toggleAutoFillPanel = async () => {
-    if (!activeCase) return;
-    const nextVal = !activeCase.autoFillPanel;
+    if (!activeCaseRef.current) return;
+    const nextVal = !activeCaseRef.current.autoFillPanel;
     if (nextVal) {
       await prefillSequentialPanel(true);
     } else {
@@ -1284,17 +1687,18 @@ export const CaseProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   const reorderGalleryJurors = async (sourceJurorId: string, targetJurorId: string) => {
-    if (!activeCase || sourceJurorId === targetJurorId) return;
+    const currentCase = activeCaseRef.current;
+    if (!currentCase || sourceJurorId === targetJurorId) return;
     pushSnapshot();
 
-    const sourceJuror = jurors.find(j => j.id === sourceJurorId);
+    const sourceJuror = jurorsRef.current.find(j => j.id === sourceJurorId);
     if (sourceJuror && sourceJuror.seatNumber !== undefined) {
       await unseatJuror(sourceJurorId);
     }
 
-    let order: (string | null)[] = activeCase.galleryOrder ? [...activeCase.galleryOrder] : [];
+    let order: (string | null)[] = currentCase.galleryOrder ? [...currentCase.galleryOrder] : [];
     if (order.length === 0) {
-      const sorted = [...jurors].sort((a, b) => {
+      const sorted = [...jurorsRef.current].sort((a, b) => {
         const numA = parseInt(a.jurorNumber, 10);
         const numB = parseInt(b.jurorNumber, 10);
         if (!isNaN(numA) && !isNaN(numB)) return numA - numB;
@@ -1317,22 +1721,23 @@ export const CaseProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   const moveJurorToGallerySpot = async (sourceJurorId: string, targetIndex: number) => {
-    if (!activeCase || targetIndex < 0) return;
+    const currentCase = activeCaseRef.current;
+    if (!currentCase || targetIndex < 0) return;
     pushSnapshot();
 
-    const sourceJuror = jurors.find(j => j.id === sourceJurorId);
+    const sourceJuror = jurorsRef.current.find(j => j.id === sourceJurorId);
     if (sourceJuror && sourceJuror.seatNumber !== undefined) {
       await unseatJuror(sourceJurorId);
     }
 
-    const sorted = [...jurors].sort((a, b) => {
+    const sorted = [...jurorsRef.current].sort((a, b) => {
       const numA = parseInt(a.jurorNumber, 10);
       const numB = parseInt(b.jurorNumber, 10);
       if (!isNaN(numA) && !isNaN(numB)) return numA - numB;
       return a.jurorNumber.localeCompare(b.jurorNumber);
     });
 
-    let order: (string | null)[] = activeCase.galleryOrder ? [...activeCase.galleryOrder] : [];
+    let order: (string | null)[] = currentCase.galleryOrder ? [...currentCase.galleryOrder] : [];
     if (order.length === 0) {
       order = sorted.map(j => j.id);
     }
@@ -1351,7 +1756,7 @@ export const CaseProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   const updateAisleSplits = async (splits: number[]) => {
-    if (!activeCase) return;
+    if (!activeCaseRef.current) return;
     await updateActiveCase({ customSplits: splits });
   };
 
@@ -1359,7 +1764,7 @@ export const CaseProvider: React.FC<{ children: React.ReactNode }> = ({ children
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement;
-      if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA') {
+      if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable) {
         return;
       }
 
@@ -1382,32 +1787,45 @@ export const CaseProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [undoStack, redoStack, jurors, peremptoryStrikes, causeChallenges, activeCase]);
+  }, [undoStack, redoStack, syncRole]);
 
   const restoreFromBackup = async (backupData: any) => {
-    if (!backupData || !backupData.caseData) {
-      throw new Error('Invalid backup file format');
+    if (!backupData || !backupData.caseData || !backupData.caseData.id) {
+      throw new Error('Invalid backup file format: missing caseData');
     }
 
-    const { caseData, jurors: importedJurors, questions: importedQuestions, causeChallenges: importedCauses, peremptoryStrikes: importedStrikes } = backupData;
+    const {
+      caseData,
+      jurors: importedJurors = [],
+      questions: importedQuestions = [],
+      causeChallenges: importedCauses = [],
+      peremptoryStrikes: importedStrikes = [],
+    } = backupData;
+
+    await Promise.all([
+      db.jurors.where('caseId').equals(caseData.id).delete(),
+      db.questions.where('caseId').equals(caseData.id).delete(),
+      db.causeChallenges.where('caseId').equals(caseData.id).delete(),
+      db.peremptoryStrikes.where('caseId').equals(caseData.id).delete(),
+    ]);
 
     await db.cases.put(caseData);
-    if (importedJurors?.length) await db.jurors.bulkPut(importedJurors);
-    if (importedQuestions?.length) await db.questions.bulkPut(importedQuestions);
-    if (importedCauses?.length) await db.causeChallenges.bulkPut(importedCauses);
-    if (importedStrikes?.length) await db.peremptoryStrikes.bulkPut(importedStrikes);
+    if (importedJurors.length) await db.jurors.bulkPut(importedJurors);
+    if (importedQuestions.length) await db.questions.bulkPut(importedQuestions);
+    if (importedCauses.length) await db.causeChallenges.bulkPut(importedCauses);
+    if (importedStrikes.length) await db.peremptoryStrikes.bulkPut(importedStrikes);
 
     await refreshData();
     await switchCase(caseData.id);
   };
 
-  const loadDemoCase = async () => {
-    const demo = getDemoCaseData();
+  const loadDemoCase = async (variant: 'criminal' | 'civil' = 'criminal') => {
+    const demo = getDemoCaseData(variant);
     await db.cases.put(demo.caseData);
     await db.jurors.bulkPut(demo.jurors);
     await db.questions.bulkPut(demo.questions);
-    await db.causeChallenges.bulkPut(demo.causeChallenges);
-    await db.peremptoryStrikes.bulkPut(demo.peremptoryStrikes);
+    if (demo.causeChallenges.length > 0) await db.causeChallenges.bulkPut(demo.causeChallenges);
+    if (demo.peremptoryStrikes.length > 0) await db.peremptoryStrikes.bulkPut(demo.peremptoryStrikes);
 
     await refreshData();
     await switchCase(demo.caseData.id);
@@ -1438,6 +1856,8 @@ export const CaseProvider: React.FC<{ children: React.ReactNode }> = ({ children
     syncAttempts,
     syncLatency,
     connectedPeers,
+    peerDisplayName,
+    setPeerDisplayName,
     sessionEndedPrompt,
     startHostingSync,
     joinSyncSession,
@@ -1459,6 +1879,7 @@ export const CaseProvider: React.FC<{ children: React.ReactNode }> = ({ children
     assignSeat,
     unseatJuror,
     setJurorRating,
+    dismissJuror,
     addQuestion,
     updateQuestion,
     deleteQuestion,
@@ -1469,8 +1890,8 @@ export const CaseProvider: React.FC<{ children: React.ReactNode }> = ({ children
     restoreFromBackup,
     loadDemoCase,
     refreshData,
-    canUndo: syncRole !== 'second_chair' && syncRole !== 'podium' && undoStack.length > 0,
-    canRedo: syncRole !== 'second_chair' && syncRole !== 'podium' && redoStack.length > 0,
+    canUndo: syncRole !== 'podium' && syncRole !== 'viewer' && undoStack.length > 0,
+    canRedo: syncRole !== 'podium' && syncRole !== 'viewer' && redoStack.length > 0,
     undo,
     redo,
     prefillSequentialPanel,
@@ -1499,11 +1920,13 @@ export const CaseProvider: React.FC<{ children: React.ReactNode }> = ({ children
     syncAttempts,
     syncLatency,
     connectedPeers,
+    peerDisplayName,
     sessionEndedPrompt,
     whispers,
     activeWhisper,
     undoStack.length,
     redoStack.length,
+    lastSyncActivity,
   ]);
 
   return <CaseContext.Provider value={value}>{children}</CaseContext.Provider>;

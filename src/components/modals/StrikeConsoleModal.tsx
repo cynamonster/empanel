@@ -1,15 +1,13 @@
 import React, { useState } from 'react';
 import { useCase } from '../../context/CaseContext';
+import { isJurorEliminated } from '../../types';
 import {
   Gavel,
   ShieldAlert,
-  TrendingDown,
-  Users,
   RotateCcw,
-  AlertTriangle,
-  Award,
   Sparkles,
-  BarChart3
+  BarChart3,
+  Printer,
 } from 'lucide-react';
 
 interface StrikeConsoleModalProps {
@@ -33,23 +31,31 @@ export const StrikeConsoleModal: React.FC<StrikeConsoleModalProps> = ({ isOpen, 
 
   const plaintiffAllowed = activeCase.plaintiffStrikesAllowed || 3;
   const defenseAllowed = activeCase.defenseStrikesAllowed || 3;
+  const altAllowed = activeCase.alternateStrikesAllowed ?? 1;
 
-  const plaintiffStrikes = peremptoryStrikes.filter(s => s.side === 'plaintiff_prosecution');
-  const defenseStrikes = peremptoryStrikes.filter(s => s.side === 'defense');
+  const plaintiffStrikes = peremptoryStrikes.filter(
+    s => s.side === 'plaintiff_prosecution' && !s.isAlternateStrike
+  );
+  const defenseStrikes = peremptoryStrikes.filter(
+    s => s.side === 'defense' && !s.isAlternateStrike
+  );
+  const altPlaintiffStrikes = peremptoryStrikes.filter(
+    s => s.side === 'plaintiff_prosecution' && s.isAlternateStrike
+  );
+  const altDefenseStrikes = peremptoryStrikes.filter(
+    s => s.side === 'defense' && s.isAlternateStrike
+  );
 
   const pRemaining = plaintiffAllowed - plaintiffStrikes.length;
   const dRemaining = defenseAllowed - defenseStrikes.length;
 
-  // Recommendation engine: Find active/seated jurors with negative ratings
-  // Priority: Seated jurors with rating < 0, then unseated with rating < 0
+  // Recommendation engine: Find active/seated jurors with negative ratings (excluding struck, cause_granted, AND dismissed)
   const strikeCandidates = jurors
-    .filter(j => !j.status.startsWith('struck_') && j.status !== 'cause_granted')
+    .filter(j => !isJurorEliminated(j.status))
     .sort((a, b) => {
-      // Prioritize seated over unseated
       const aSeated = a.seatNumber !== undefined ? 1 : 0;
       const bSeated = b.seatNumber !== undefined ? 1 : 0;
       if (aSeated !== bSeated) return bSeated - aSeated;
-      // Lower rating first (e.g. -3 before -1)
       return a.rating - b.rating;
     });
 
@@ -374,13 +380,18 @@ export const StrikeConsoleModal: React.FC<StrikeConsoleModalProps> = ({ isOpen, 
                         <span className={`font-bold px-2 py-0.5 rounded text-[11px] ${
                           s.side === 'plaintiff_prosecution' ? 'bg-rose-900/70 text-rose-300' : 'bg-blue-900/70 text-blue-300'
                         }`}>
-                          {s.side === 'plaintiff_prosecution' ? (activeCase.caseType === 'criminal' ? 'Prosecution' : 'Plaintiff') : 'Defense'} Round {s.round}
+                          {s.side === 'plaintiff_prosecution' ? (activeCase.caseType === 'criminal' ? 'Prosecution' : 'Plaintiff') : 'Defense'} {s.isAlternateStrike ? `Alt Round ${s.round}` : `Round ${s.round}`}
                         </span>
                         <div>
                           <span className="font-bold font-mono text-slate-100">
                             Juror #{s.jurorNumber}
                           </span>
                           <span className="text-slate-300 ml-2">{s.jurorName}</span>
+                          {s.author && (
+                            <span className="ml-2 text-[10px] px-1.5 py-0.2 rounded bg-slate-800 text-slate-400 border border-slate-700">
+                              by {s.author}
+                            </span>
+                          )}
                           {s.notes && <p className="text-[11px] text-slate-500 mt-0.5">{s.notes}</p>}
                         </div>
                       </div>
@@ -421,6 +432,9 @@ export const StrikeConsoleModal: React.FC<StrikeConsoleModalProps> = ({ isOpen, 
                             Juror #{c.jurorNumber}
                           </span>
                           <span className="text-slate-300 font-medium">{c.jurorName}</span>
+                          <span className="text-[10px] px-1.5 py-0.2 rounded bg-slate-900 border border-slate-700 text-slate-400">
+                            {c.raisedBy === 'opponent' ? 'Opposing Counsel' : 'Our Side'}
+                          </span>
                         </div>
                         <span className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider ${
                           c.ruling === 'granted' ? 'bg-red-900/70 text-red-200 border border-red-700' :
@@ -430,8 +444,11 @@ export const StrikeConsoleModal: React.FC<StrikeConsoleModalProps> = ({ isOpen, 
                           Ruling: {c.ruling}
                         </span>
                       </div>
-                      <div className="text-slate-400 bg-slate-900 p-2 rounded-lg border border-slate-800/80">
-                        <strong className="text-slate-300">Grounds:</strong> {c.grounds}
+                      <div className="text-slate-400 bg-slate-900 p-2 rounded-lg border border-slate-800/80 space-y-1">
+                        <div><strong className="text-slate-300">Grounds:</strong> {c.grounds}</div>
+                        {c.judgeComment && (
+                          <div className="text-[11px] text-amber-300/90"><strong className="text-amber-200">Court Record:</strong> {c.judgeComment}</div>
+                        )}
                       </div>
                     </div>
                   ))}
@@ -522,9 +539,39 @@ export const StrikeConsoleModal: React.FC<StrikeConsoleModalProps> = ({ isOpen, 
           )}
         </div>
 
+        {/* Alternate Strike Summary (when alternate seats > 0) */}
+        {(activeCase.alternateCount ?? 0) > 0 && (
+          <div className="px-3 py-1.5 bg-purple-950/30 border border-purple-800/40 rounded-xl flex items-center justify-between text-[11px] text-purple-200 mb-1">
+            <span className="font-semibold uppercase tracking-wider text-purple-300">
+              Separate Alternate Strike Pool ({altAllowed} Allowed / Side):
+            </span>
+            <div className="font-mono space-x-3">
+              <span>
+                {activeCase.caseType === 'criminal' ? 'Pros' : 'Plf'} Alt: {Math.max(0, altAllowed - altPlaintiffStrikes.length)}/{altAllowed}
+              </span>
+              <span className="text-purple-700">|</span>
+              <span>
+                Def Alt: {Math.max(0, altAllowed - altDefenseStrikes.length)}/{altAllowed}
+              </span>
+            </div>
+          </div>
+        )}
+
         {/* Footer */}
-        <div className="border-t border-slate-800 pt-3 flex justify-end">
+        <div className="border-t border-slate-800 pt-3 flex items-center justify-between">
           <button
+            type="button"
+            onClick={() => {
+              onClose();
+              setTimeout(() => window.print(), 120);
+            }}
+            className="px-3.5 py-2 bg-slate-800 hover:bg-slate-750 border border-slate-700 text-indigo-300 font-semibold rounded-xl text-xs transition-colors flex items-center space-x-1.5"
+          >
+            <Printer className="w-3.5 h-3.5" />
+            <span>Print Courtroom Strike Sheet</span>
+          </button>
+          <button
+            type="button"
             onClick={onClose}
             className="px-5 py-2 bg-slate-800 hover:bg-slate-750 text-slate-200 font-semibold rounded-xl text-xs transition-colors"
           >

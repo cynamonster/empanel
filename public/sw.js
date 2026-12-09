@@ -1,5 +1,5 @@
 // Empanel PWA Service Worker
-// Offline-first caching with graceful network & CORS error fallbacks
+// Offline-first caching with build-injected asset manifest & graceful network fallbacks
 
 const CACHE_NAME = 'empanel-pwa-v1';
 const PRECACHE_ASSETS = [
@@ -7,20 +7,27 @@ const PRECACHE_ASSETS = [
   '/index.html',
   '/manifest.json',
   '/icon.svg',
+  '/icon-192.png',
+  '/icon-512.png',
+  '/apple-touch-icon.png',
 ];
 
-// Install: precache application shell
+// Install: precache full application shell (including Vite hashed JS/CSS injected at build time)
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => {
-      return cache.addAll(PRECACHE_ASSETS).catch((err) => {
-        console.warn('[SW] Precache skipped in current environment:', err);
-      });
+    caches.open(CACHE_NAME).then(async (cache) => {
+      await Promise.all(
+        PRECACHE_ASSETS.map((assetUrl) =>
+          cache.add(new Request(assetUrl, { cache: 'reload' })).catch((err) => {
+            console.warn('[SW] Precache skipped for asset:', assetUrl, err);
+          })
+        )
+      );
     }).then(() => self.skipWaiting())
   );
 });
 
-// Activate: cleanup stale caches
+// Activate: cleanup stale caches and immediately claim open clients
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys().then((cacheNames) => {
@@ -33,48 +40,78 @@ self.addEventListener('activate', (event) => {
   );
 });
 
-// Fetch: network-first for navigation, stale-while-revalidate for assets
-// Gracefully falls back to cache on CORS errors or dropped network connections
+// Allow client page to warm any runtime-discovered scripts/stylesheets immediately after registration
+self.addEventListener('message', (event) => {
+  const data = event.data;
+  if (data && data.type === 'WARM_RUNTIME_ASSETS' && Array.isArray(data.urls)) {
+    event.waitUntil(
+      caches.open(CACHE_NAME).then((cache) =>
+        Promise.all(
+          data.urls.map((u) =>
+            caches.match(u).then((existing) => {
+              if (existing) return;
+              return cache.add(u).catch(() => {});
+            })
+          )
+        )
+      )
+    );
+  }
+});
+
+// Fetch: network-first for navigation, cache-first with background revalidation for hashed/static assets
 self.addEventListener('fetch', (event) => {
   const req = event.request;
   const url = new URL(req.url);
 
-  // 1. Skip non-GET requests and WebSocket signaling relays
-  if (req.method !== 'GET' || url.pathname.startsWith('/api/relay') || req.headers.get('Upgrade') === 'websocket') {
+  // 1. Skip non-GET requests, LAN IP helper, and WebSocket signaling relays
+  if (
+    req.method !== 'GET' ||
+    url.pathname.startsWith('/api/') ||
+    req.headers.get('Upgrade') === 'websocket'
+  ) {
     return;
   }
 
   // 2. Skip Vite dev server internal HMR endpoints
-  if (url.pathname.includes('@vite') || url.pathname.includes('@fs') || url.pathname.includes('hot-update')) {
+  if (
+    url.pathname.includes('@vite') ||
+    url.pathname.includes('@fs') ||
+    url.pathname.includes('hot-update') ||
+    url.pathname.startsWith('/src/') ||
+    url.pathname.startsWith('/node_modules/')
+  ) {
     return;
   }
 
-  // 3. Navigation requests (HTML page loads): Network-first with cache fallback
+  // 3. Navigation requests (HTML page loads): Network-first with guaranteed cached shell fallback
   if (req.mode === 'navigate') {
     event.respondWith(
       fetch(req)
         .then((response) => {
           if (response && response.status === 200) {
             const copy = response.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
+            caches.open(CACHE_NAME).then((cache) => cache.put('/index.html', copy));
           }
           return response;
         })
-        .catch(async (error) => {
-          console.warn('[SW] Navigation network request failed (offline or CORS). Falling back to cached shell:', error);
+        .catch(async () => {
           const cached = await caches.match(req);
           if (cached) return cached;
           const indexFallback = await caches.match('/index.html');
           if (indexFallback) return indexFallback;
           const rootFallback = await caches.match('/');
           if (rootFallback) return rootFallback;
-          throw error;
+          return new Response('Offline — please reload once connected to cache courtroom workspace.', {
+            status: 503,
+            headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+          });
         })
     );
     return;
   }
 
-  // 4. Static assets & API queries: Cache with network background revalidation
+  // 4. Static assets (hashed JS/CSS, icons, manifest): Cache-first with background refresh
   event.respondWith(
     caches.match(req).then((cachedResponse) => {
       const fetchPromise = fetch(req)
@@ -87,9 +124,7 @@ self.addEventListener('fetch', (event) => {
           }
           return networkResponse;
         })
-        .catch((fetchError) => {
-          // Gracefully catch CORS failures or offline states so they don't break the app
-          console.warn('[SW] Asset fetch failed, falling back to cache:', req.url, fetchError);
+        .catch(() => {
           if (cachedResponse) {
             return cachedResponse;
           }

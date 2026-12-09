@@ -1,6 +1,6 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { useCase } from '../../context/CaseContext';
-import { Settings, Trash2, Check, Scale, Download, FileSpreadsheet, FileJson } from 'lucide-react';
+import { Settings, Trash2, Check, FileSpreadsheet, FileJson } from 'lucide-react';
 import { exportJurorsToCSV, exportCaseBackupJSON } from '../../utils/exportUtils';
 
 interface CaseSettingsModalProps {
@@ -19,21 +19,41 @@ export const CaseSettingsModal: React.FC<CaseSettingsModalProps> = ({ isOpen, on
     peremptoryStrikes,
   } = useCase();
 
-  if (!isOpen || !activeCase) return null;
+  const [name, setName] = useState(activeCase?.name || '');
+  const [caseNumber, setCaseNumber] = useState(activeCase?.caseNumber || '');
+  const [court, setCourt] = useState(activeCase?.court || '');
+  const [judge, setJudge] = useState(activeCase?.judge || '');
+  const [caseType, setCaseType] = useState(activeCase?.caseType || 'criminal');
+  const [ourSide, setOurSide] = useState(activeCase?.ourSide || 'defense');
+  const [plaintiffStrikes, setPlaintiffStrikes] = useState(activeCase?.plaintiffStrikesAllowed ?? 3);
+  const [defenseStrikes, setDefenseStrikes] = useState(activeCase?.defenseStrikesAllowed ?? 3);
+  const [boxSize, setBoxSize] = useState(activeCase?.boxSize ?? 6);
+  const [alternateCount, setAlternateCount] = useState(activeCase?.alternateCount ?? 1);
+  const [gridCols, setGridCols] = useState(activeCase?.gridCols ?? 8);
+  const [galleryGutters, setGalleryGutters] = useState<'none' | '1'>(activeCase?.galleryGutters || '1');
+  const [galleryOrigin, setGalleryOrigin] = useState<'bottom-left' | 'top-left' | 'top-right'>(
+    activeCase?.galleryOrigin || 'bottom-left'
+  );
 
-  const [name, setName] = useState(activeCase.name);
-  const [caseNumber, setCaseNumber] = useState(activeCase.caseNumber || '');
-  const [court, setCourt] = useState(activeCase.court || '');
-  const [judge, setJudge] = useState(activeCase.judge || '');
-  const [caseType, setCaseType] = useState(activeCase.caseType);
-  const [ourSide, setOurSide] = useState(activeCase.ourSide);
-  const [plaintiffStrikes, setPlaintiffStrikes] = useState(activeCase.plaintiffStrikesAllowed);
-  const [defenseStrikes, setDefenseStrikes] = useState(activeCase.defenseStrikesAllowed);
-  const [boxSize, setBoxSize] = useState(activeCase.boxSize);
-  const [alternateCount, setAlternateCount] = useState(activeCase.alternateCount);
-  const [gridCols, setGridCols] = useState(activeCase.gridCols);
-  const [galleryGutters, setGalleryGutters] = useState(activeCase.galleryGutters || '1');
-  const [galleryOrigin, setGalleryOrigin] = useState(activeCase.galleryOrigin || 'bottom-left');
+  useEffect(() => {
+    if (isOpen && activeCase) {
+      setName(activeCase.name);
+      setCaseNumber(activeCase.caseNumber || '');
+      setCourt(activeCase.court || '');
+      setJudge(activeCase.judge || '');
+      setCaseType(activeCase.caseType);
+      setOurSide(activeCase.ourSide);
+      setPlaintiffStrikes(activeCase.plaintiffStrikesAllowed);
+      setDefenseStrikes(activeCase.defenseStrikesAllowed);
+      setBoxSize(activeCase.boxSize);
+      setAlternateCount(activeCase.alternateCount);
+      setGridCols(activeCase.gridCols);
+      setGalleryGutters(activeCase.galleryGutters || '1');
+      setGalleryOrigin(activeCase.galleryOrigin || 'bottom-left');
+    }
+  }, [isOpen, activeCase?.id]);
+
+  if (!isOpen || !activeCase) return null;
 
   const applyPreset = (type: 'civil' | 'criminal') => {
     setCaseType(type);

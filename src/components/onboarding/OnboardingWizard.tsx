@@ -151,9 +151,9 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
       id: 'podium-pairing',
       targetSelector: '[data-tour="pair-btn"]',
       title: 'Lead Counsel Podium Pairing',
-      subtitle: 'Zero-Knowledge E2EE Prompter Sync',
+      subtitle: 'Encrypted Co-Counsel Prompter Sync',
       description:
-        'Pair Lead Counsel\'s smartphone or iPad at the lectern with a 4-letter PIN. Second Chair can send silent whisper cues live from counsel table during questioning.',
+        'Pair Lead Counsel\'s smartphone or iPad at the lectern via QR scan or 6-letter session PIN. Second Chair can send silent whisper cues live from counsel table during questioning.',
       actionHint: 'Click Finish Tour to start your session',
       icon: <Radio className="w-4 h-4 text-indigo-400" />,
       placement: 'bottom' as const,
@@ -161,6 +161,10 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
   ];
 
   const currentStep = steps[Math.min(currentStepIndex, steps.length - 1)];
+  const currentStepId = currentStep?.id;
+  const currentTargetSelector = currentStep?.targetSelector;
+  const currentFallbackSelector = currentStep?.fallbackSelector;
+  const currentPlacement = currentStep?.placement || 'bottom';
 
   // Auto-progress when user completes an interactive action
   useEffect(() => {
@@ -336,7 +340,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
       window.removeEventListener('resize', updatePosition);
       window.removeEventListener('scroll', updatePosition, true);
     };
-  }, [isOpen, currentStep, currentStepIndex]);
+  }, [isOpen, currentStepId, currentTargetSelector, currentFallbackSelector, currentPlacement, currentStepIndex]);
 
   // Keyboard navigation
   useEffect(() => {

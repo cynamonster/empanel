@@ -15,13 +15,14 @@ import { WhisperInputBar } from './components/podium/WhisperInputBar';
 import { LandingPage } from './components/landing/LandingPage';
 import { OnboardingWizard } from './components/onboarding/OnboardingWizard';
 import { normalizePin, isValidPin } from './sync/crypto';
+import { MessageSquare } from 'lucide-react';
 
 interface CourtroomWorkspaceProps {
   onReturnToLanding: () => void;
 }
 
 const CourtroomWorkspace: React.FC<CourtroomWorkspaceProps> = ({ onReturnToLanding }) => {
-  const { viewMode, syncRole, syncStatus, connectedPeers, joinSyncSession, loadDemoCase } = useCase();
+  const { viewMode, syncRole, syncStatus, connectedPeers, joinSyncSession, loadDemoCase, activeWhisper, dismissWhisper } = useCase();
 
   const [isIntakeOpen, setIsIntakeOpen] = useState(false);
   const [isStrikeConsoleOpen, setIsStrikeConsoleOpen] = useState(false);
@@ -67,74 +68,91 @@ const CourtroomWorkspace: React.FC<CourtroomWorkspaceProps> = ({ onReturnToLandi
     setIsPairOpen(true);
   };
 
-  // Explicit podium mode: render Podium View
-  if (viewMode === 'podium' || syncRole === 'podium') {
-    return (
-      <>
-        <PodiumView />
-        <PairSessionModal
-          isOpen={isPairOpen}
-          onClose={() => setIsPairOpen(false)}
-          initialTab={pairModalTab}
-        />
-        <SessionEndedModal />
-      </>
-    );
-  }
-
-  // Standard Table Console (Second Chair) View
+  // Explicit podium mode: render Podium View while keeping shared modals mounted
   return (
-    <div className="flex flex-col h-screen w-screen overflow-hidden bg-slate-950 text-slate-100 font-sans">
-      {/* Top Navigation */}
-      <Navbar
-        onOpenIntake={() => setIsIntakeOpen(true)}
-        onOpenSettings={() => setIsSettingsOpen(true)}
-        onOpenNewCase={() => setIsNewCaseOpen(true)}
-        onOpenPairModal={handleOpenPairModal}
-        onReturnToLanding={onReturnToLanding}
-        onOpenTutorial={() => setIsTutorialOpen(true)}
-      />
+    <>
+      {viewMode === 'podium' || syncRole === 'podium' ? (
+        <PodiumView onOpenPairModal={handleOpenPairModal} />
+      ) : (
+        <div className="app-shell flex flex-col h-screen w-screen overflow-hidden bg-slate-950 text-slate-100 font-sans">
+          {/* Top Navigation */}
+          <Navbar
+            onOpenIntake={() => setIsIntakeOpen(true)}
+            onOpenStrikeConsole={() => setIsStrikeConsoleOpen(true)}
+            onOpenSettings={() => setIsSettingsOpen(true)}
+            onOpenNewCase={() => setIsNewCaseOpen(true)}
+            onOpenPairModal={handleOpenPairModal}
+            onReturnToLanding={onReturnToLanding}
+            onOpenTutorial={() => setIsTutorialOpen(true)}
+          />
 
-      {/* Real-time Group Question Logger Banner (When Active) */}
-      <QuestionLoggerDrawer />
+          {/* Real-time Group Question Logger Banner (When Active) */}
+          <QuestionLoggerDrawer />
 
-      {/* Main 2-Pane Command Center */}
-      <div className="flex-1 flex overflow-hidden relative">
-        {/* Left/Center Workspace: Seating Layout */}
-        <main className="flex-1 flex flex-col overflow-hidden relative">
-          <SeatingBoxView />
-        </main>
+          {/* Incoming Silent Whisper Alert from Podium / Co-Counsel */}
+          {activeWhisper && !activeWhisper.dismissed && (
+            <div className="no-print bg-indigo-950/95 border-b border-indigo-500/50 px-4 py-2.5 flex items-center justify-between gap-3 z-25 shadow-lg">
+              <div className="flex items-center space-x-2.5 min-w-0">
+                <MessageSquare className="w-4 h-4 text-amber-400 shrink-0" />
+                <span className="text-[11px] font-bold uppercase tracking-wider text-indigo-300 shrink-0">
+                  Whisper from {activeWhisper.author || (activeWhisper.sender === 'podium' ? 'Podium' : 'Co-Counsel')}:
+                </span>
+                <span className="text-xs sm:text-sm font-semibold text-white truncate">
+                  {activeWhisper.text}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => dismissWhisper(activeWhisper.id)}
+                className="px-2.5 py-1 bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-slate-200 rounded-lg shrink-0"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
 
-        {/* Right Collapsible Context Drawer: Juror Profiling & Courtroom Action */}
-        <JurorDetailDrawer />
-      </div>
+          {/* Main 2-Pane Command Center */}
+          <div className="flex-1 flex overflow-hidden relative">
+            {/* Left/Center Workspace: Seating Layout */}
+            <main className="flex-1 flex flex-col overflow-hidden relative">
+              <SeatingBoxView />
+            </main>
 
-      {/* Second Chair Whisper Input & Live Sync Status Bar (only visible when a podium viewer is connected) */}
-      {(syncStatus === 'connected_p2p' || syncStatus === 'connected_relay') && connectedPeers.some(p => p.role === 'podium') && (
-        <WhisperInputBar onOpenPairModal={handleOpenPairModal} />
+            {/* Right Collapsible Context Drawer: Juror Profiling & Courtroom Action */}
+            <JurorDetailDrawer />
+          </div>
+
+          {/* Second Chair Whisper Input & Live Sync Status Bar (visible when a podium peer is connected) */}
+          {(syncStatus === 'connected_p2p' || syncStatus === 'connected_relay') &&
+            connectedPeers.some(p => p.role === 'podium') && (
+              <WhisperInputBar onOpenPairModal={handleOpenPairModal} />
+            )}
+
+          {/* Table Console Modals */}
+          <IntakeModal isOpen={isIntakeOpen} onClose={() => setIsIntakeOpen(false)} />
+          <StrikeConsoleModal isOpen={isStrikeConsoleOpen} onClose={() => setIsStrikeConsoleOpen(false)} />
+          <CaseSettingsModal isOpen={isSettingsOpen} onClose={() => setIsSettingsOpen(false)} />
+          <NewCaseModal isOpen={isNewCaseOpen} onClose={() => setIsNewCaseOpen(false)} />
+
+          {/* First-Run & On-Demand Interactive Spotlight Tour */}
+          <OnboardingWizard
+            isOpen={isTutorialOpen}
+            onClose={() => setIsTutorialOpen(false)}
+            onLoadDemo={() => loadDemoCase('criminal')}
+            onCloseIntake={() => setIsIntakeOpen(false)}
+            isStrikeConsoleOpen={isStrikeConsoleOpen}
+          />
+        </div>
       )}
 
-      {/* Modals */}
-      <IntakeModal isOpen={isIntakeOpen} onClose={() => setIsIntakeOpen(false)} />
-      <StrikeConsoleModal isOpen={isStrikeConsoleOpen} onClose={() => setIsStrikeConsoleOpen(false)} />
-      <CaseSettingsModal isOpen={isSettingsOpen} onClose={() => setIsSettingsOpen(false)} />
-      <NewCaseModal isOpen={isNewCaseOpen} onClose={() => setIsNewCaseOpen(false)} />
+      {/* Shared Session Modals (kept mounted across Table <-> Podium transitions) */}
       <PairSessionModal
         isOpen={isPairOpen}
         onClose={() => setIsPairOpen(false)}
         initialTab={pairModalTab}
       />
       <SessionEndedModal />
-
-      {/* First-Run & On-Demand Interactive Spotlight Tour */}
-      <OnboardingWizard
-        isOpen={isTutorialOpen}
-        onClose={() => setIsTutorialOpen(false)}
-        onLoadDemo={loadDemoCase}
-        onCloseIntake={() => setIsIntakeOpen(false)}
-        isStrikeConsoleOpen={isStrikeConsoleOpen}
-      />
-    </div>
+    </>
   );
 };
 

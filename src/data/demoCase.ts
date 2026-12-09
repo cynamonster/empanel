@@ -1,6 +1,6 @@
 import type { Case, Juror, Question, CauseChallenge, PeremptoryStrikeAction } from '../types';
 
-export function getDemoCaseData(): {
+export function getDemoCaseData(_variant: 'criminal' | 'civil' = 'criminal'): {
   caseData: Case;
   jurors: Juror[];
   questions: Question[];

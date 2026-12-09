@@ -1,7 +1,9 @@
 import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import os from 'node:os';
+import path from 'node:path';
 import type { IncomingMessage } from 'node:http';
 import type { Socket } from 'node:net';
 
@@ -207,7 +209,7 @@ function empanelRelayPlugin(): Plugin {
     });
   }
 
-  function attachLanIpEndpoint(middlewares: any) {
+  function attachLanIpEndpoint(middlewares: any, getPort: () => number) {
     if (!middlewares) return;
     middlewares.use('/api/lan-ip', (req: any, res: any) => {
       res.setHeader('Access-Control-Allow-Origin', '*');
@@ -219,7 +221,7 @@ function empanelRelayPlugin(): Plugin {
         return;
       }
       res.setHeader('Content-Type', 'application/json');
-      res.end(JSON.stringify({ ip: getLanIp(), port: 5173 }));
+      res.end(JSON.stringify({ ip: getLanIp(), port: getPort() }));
     });
   }
 
@@ -227,7 +229,10 @@ function empanelRelayPlugin(): Plugin {
     name: 'empanel-relay-server',
     configureServer(server) {
       attachRelay(server.httpServer);
-      attachLanIpEndpoint(server.middlewares);
+      attachLanIpEndpoint(server.middlewares, () => {
+        const addr = server.httpServer?.address();
+        return typeof addr === 'object' && addr?.port ? addr.port : (server.config.server.port || 5173);
+      });
 
       // Keep Vite HMR custom listener as secondary companion
       server.ws.on('empanel:signal', (payload: any, client: any) => {
@@ -240,13 +245,82 @@ function empanelRelayPlugin(): Plugin {
     },
     configurePreviewServer(server) {
       attachRelay(server.httpServer);
-      attachLanIpEndpoint(server.middlewares);
+      attachLanIpEndpoint(server.middlewares, () => {
+        const addr = server.httpServer?.address();
+        return typeof addr === 'object' && addr?.port ? addr.port : (server.config.preview.port || 5173);
+      });
+    },
+  };
+}
+
+/**
+ * Injects every built static asset (including Vite hashed JS/CSS chunks) and a
+ * content-derived CACHE_NAME into `dist/sw.js` so offline courtroom reloads work
+ * after a single initial visit.
+ */
+function empanelPwaPrecachePlugin(): Plugin {
+  let outDir = 'dist';
+
+  function collectAssets(dir: string, baseDir: string, acc: string[]) {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (entry.name.startsWith('.')) continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        collectAssets(full, baseDir, acc);
+      } else if (entry.isFile() && entry.name !== 'sw.js') {
+        const rel = '/' + path.relative(baseDir, full).split(path.sep).join('/');
+        acc.push(rel);
+      }
+    }
+  }
+
+  return {
+    name: 'empanel-pwa-precache',
+    apply: 'build',
+    configResolved(config) {
+      outDir = path.resolve(config.root, config.build.outDir);
+    },
+    closeBundle() {
+      const swPath = path.join(outDir, 'sw.js');
+      if (!fs.existsSync(swPath)) return;
+
+      const discovered: string[] = ['/'];
+      collectAssets(outDir, outDir, discovered);
+      const uniqueAssets = Array.from(new Set(discovered)).sort();
+
+      const hash = crypto
+        .createHash('sha256')
+        .update(uniqueAssets.join('|'))
+        .digest('hex')
+        .slice(0, 10);
+
+      let swSource = fs.readFileSync(swPath, 'utf8');
+      swSource = swSource.replace(
+        /const CACHE_NAME = ['"][^'"]+['"];/,
+        `const CACHE_NAME = 'empanel-pwa-${hash}';`
+      );
+      swSource = swSource.replace(
+        /const PRECACHE_ASSETS = \[[\s\S]*?\];/,
+        `const PRECACHE_ASSETS = ${JSON.stringify(uniqueAssets, null, 2)};`
+      );
+      fs.writeFileSync(swPath, swSource, 'utf8');
     },
   };
 }
 
 export default defineConfig({
-  plugins: [react(), empanelRelayPlugin()],
+  plugins: [react(), empanelRelayPlugin(), empanelPwaPrecachePlugin()],
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          'react-vendor': ['react', 'react-dom'],
+          'db-vendor': ['dexie'],
+          'icons-vendor': ['lucide-react'],
+        },
+      },
+    },
+  },
   server: {
     host: true, // Bind to 0.0.0.0 so other computers on the LAN/Wi-Fi can connect
     port: 5173,

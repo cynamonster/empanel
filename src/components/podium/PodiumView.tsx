@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { useCase } from '../../context/CaseContext';
 import { PodiumJurorCard } from './PodiumJurorCard';
-import type { Juror } from '../../types';
+import { isJurorEliminated, type Juror } from '../../types';
 import {
   Radio,
   Maximize2,
@@ -11,20 +11,21 @@ import {
   MessageSquare,
   X,
   User,
-  MapPin,
-  Briefcase,
-  GraduationCap,
   Scale,
   Hand,
-  CheckCircle2,
-  AlertTriangle,
   FileText,
-  Volume2,
   Unlink,
   ShieldAlert,
   Gavel,
-  LayoutGrid
+  LayoutGrid,
+  Users,
+  Send,
+  Check,
 } from 'lucide-react';
+
+interface PodiumViewProps {
+  onOpenPairModal?: (tab?: 'host' | 'viewer') => void;
+}
 
 function getColumnSplits(totalCols: number, gutters: 'none' | '1'): number[] {
   if (gutters === 'none' || totalCols < 2) return [totalCols];
@@ -33,7 +34,7 @@ function getColumnSplits(totalCols: number, gutters: 'none' | '1'): number[] {
   return [left, right];
 }
 
-export const PodiumView: React.FC = () => {
+export const PodiumView: React.FC<PodiumViewProps> = () => {
   const {
     activeCase,
     jurors,
@@ -41,8 +42,8 @@ export const PodiumView: React.FC = () => {
     activeQuestionId,
     activeWhisper,
     dismissWhisper,
+    sendWhisper,
     syncStatus,
-    syncLatency,
     changeSyncRole,
     disconnectSync,
   } = useCase();
@@ -51,8 +52,12 @@ export const PodiumView: React.FC = () => {
   const [highContrastLight, setHighContrastLight] = useState(false);
   const [spotlightJurorId, setSpotlightJurorId] = useState<string | null>(null);
   const [isMobile, setIsMobile] = useState(() => typeof window !== 'undefined' && window.innerWidth < 768);
+  const [podiumSection, setPodiumSection] = useState<'all' | 'box' | 'gallery'>(() =>
+    typeof window !== 'undefined' && window.innerWidth < 768 ? 'box' : 'all'
+  );
+  const [replyText, setReplyText] = useState('');
+  const [replySent, setReplySent] = useState(false);
 
-  // Window resize listener to dynamically toggle compact card grid on mobile
   useEffect(() => {
     const handleResize = () => {
       setIsMobile(window.innerWidth < 768);
@@ -61,7 +66,6 @@ export const PodiumView: React.FC = () => {
     return () => window.removeEventListener('resize', handleResize);
   }, []);
 
-  // Fullscreen toggle
   const toggleFullscreen = () => {
     if (!document.fullscreenElement) {
       document.documentElement.requestFullscreen().catch(() => {});
@@ -72,10 +76,11 @@ export const PodiumView: React.FC = () => {
     }
   };
 
-  // Keyboard shortcut listener (Space to dismiss whisper, Esc to close spotlight, numeric keys)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === ' ' && activeWhisper) {
+      const target = e.target as HTMLElement | null;
+      const isInput = target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement;
+      if (!isInput && e.key === ' ' && activeWhisper) {
         e.preventDefault();
         dismissWhisper(activeWhisper.id);
       } else if (e.key === 'Escape' && spotlightJurorId) {
@@ -87,38 +92,76 @@ export const PodiumView: React.FC = () => {
   }, [activeWhisper, spotlightJurorId]);
 
   const gridCols = activeCase?.gridCols || 8;
+  const boxSize = activeCase?.boxSize || 6;
+  const alternateCount = activeCase?.alternateCount ?? 1;
   const gutters = (activeCase?.galleryGutters === 'none' ? 'none' : '1') as 'none' | '1';
   const origin = activeCase?.galleryOrigin || 'bottom-left';
 
   const splits = useMemo(() => getColumnSplits(gridCols, gutters), [gridCols, gutters]);
 
-  // Sort full jury pool (respecting manual gallery order or juror numbers)
-  const sortedJurors = useMemo(() => {
-    return [...jurors].sort((a, b) => {
-      if (activeCase?.galleryOrder && activeCase.galleryOrder.length > 0) {
-        const idxA = activeCase.galleryOrder.indexOf(a.id);
-        const idxB = activeCase.galleryOrder.indexOf(b.id);
-        if (idxA !== -1 && idxB !== -1) return idxA - idxB;
-        if (idxA !== -1) return -1;
-        if (idxB !== -1) return 1;
-      }
-      const numA = parseInt(a.jurorNumber, 10);
-      const numB = parseInt(b.jurorNumber, 10);
-      if (!isNaN(numA) && !isNaN(numB)) return numA - numB;
-      return a.jurorNumber.localeCompare(b.jurorNumber);
-    });
-  }, [jurors, activeCase?.galleryOrder]);
+  // Seated Jury Box + Alternates
+  const seatedPanel = useMemo(() => {
+    const panel = jurors
+      .filter(j => j.seatNumber !== undefined && !j.isAlternate && !isJurorEliminated(j.status))
+      .sort((a, b) => (a.seatNumber || 0) - (b.seatNumber || 0));
+    const alts = jurors
+      .filter(j => j.seatNumber !== undefined && j.isAlternate && !isJurorEliminated(j.status))
+      .sort((a, b) => (a.seatNumber || 0) - (b.seatNumber || 0));
+    return { panel, alts };
+  }, [jurors]);
 
-  // Arrange pool jurors into courtroom rows
-  const numRows = Math.max(1, Math.ceil(sortedJurors.length / gridCols));
+  // Preserve exact galleryOrder slots (including null gaps) so coordinates match counsel table
+  const slotJurors = useMemo(() => {
+    const jurorsMap = new Map(jurors.map(j => [j.id, j]));
+    const galleryOrder = activeCase?.galleryOrder;
+    let slots: (Juror | null)[] = [];
+
+    if (galleryOrder && galleryOrder.length > 0) {
+      slots = galleryOrder.map(id => (id ? jurorsMap.get(id) || null : null));
+      const placedIds = new Set(galleryOrder.filter(Boolean));
+      const unplacedJurors = jurors
+        .filter(j => !placedIds.has(j.id))
+        .sort((a, b) => {
+          const numA = parseInt(a.jurorNumber, 10);
+          const numB = parseInt(b.jurorNumber, 10);
+          if (!isNaN(numA) && !isNaN(numB)) return numA - numB;
+          return a.jurorNumber.localeCompare(b.jurorNumber);
+        });
+      let unplacedIdx = 0;
+      for (let i = 0; i < slots.length && unplacedIdx < unplacedJurors.length; i++) {
+        if (slots[i] === null) {
+          slots[i] = unplacedJurors[unplacedIdx++];
+        }
+      }
+      while (unplacedIdx < unplacedJurors.length) {
+        slots.push(unplacedJurors[unplacedIdx++]);
+      }
+    } else {
+      slots = [...jurors].sort((a, b) => {
+        const numA = parseInt(a.jurorNumber, 10);
+        const numB = parseInt(b.jurorNumber, 10);
+        if (!isNaN(numA) && !isNaN(numB)) return numA - numB;
+        return a.jurorNumber.localeCompare(b.jurorNumber);
+      });
+    }
+
+    const totalRows = Math.max(1, Math.ceil(slots.length / gridCols));
+    const totalSlots = totalRows * gridCols;
+    const padded = [...slots];
+    while (padded.length < totalSlots) {
+      padded.push(null);
+    }
+    return padded;
+  }, [jurors, activeCase?.galleryOrder, gridCols]);
+
+  const numRows = Math.max(1, Math.ceil(slotJurors.length / gridCols));
   const rowsData = useMemo(() => {
     const rows: { rowNumber: number; jurors: (Juror | null)[] }[] = [];
     for (let r = 0; r < numRows; r++) {
       const startIdx = r * gridCols;
       const rowJurors: (Juror | null)[] = [];
       for (let c = 0; c < gridCols; c++) {
-        const jIdx = startIdx + c;
-        rowJurors.push(jIdx < sortedJurors.length ? sortedJurors[jIdx] : null);
+        rowJurors.push(slotJurors[startIdx + c] || null);
       }
       if (origin === 'top-right') {
         rowJurors.reverse();
@@ -126,7 +169,7 @@ export const PodiumView: React.FC = () => {
       rows.push({ rowNumber: r + 1, jurors: rowJurors });
     }
     return origin === 'bottom-left' ? [...rows].reverse() : rows;
-  }, [numRows, gridCols, sortedJurors, origin]);
+  }, [numRows, gridCols, slotJurors, origin]);
 
   if (!activeCase) {
     return (
@@ -135,6 +178,7 @@ export const PodiumView: React.FC = () => {
         <div className="text-base font-semibold text-slate-200">Connecting to Courtroom Session...</div>
         <div className="text-xs text-slate-400 font-mono">Syncing live jury pool data with table console</div>
         <button
+          type="button"
           onClick={() => disconnectSync()}
           className="mt-4 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 text-xs font-semibold transition-colors flex items-center gap-1.5"
         >
@@ -145,44 +189,78 @@ export const PodiumView: React.FC = () => {
     );
   }
 
-  // Active question details
   const activeQuestion = questions.find(q => q.id === activeQuestionId);
   const totalRaisedHands = activeQuestionId
     ? jurors.filter(j => j.responses?.[activeQuestionId]?.answeredYes).length
     : 0;
-
-  // Active spotlight juror
   const spotlightJuror = jurors.find(j => j.id === spotlightJurorId);
 
   const themeClasses = highContrastLight
     ? 'bg-slate-100 text-slate-900'
     : 'bg-slate-950 text-slate-100';
 
+  const handleReplySend = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!replyText.trim()) return;
+    await sendWhisper(replyText.trim());
+    setReplyText('');
+    setReplySent(true);
+    setTimeout(() => setReplySent(false), 1500);
+  };
+
+  const showBoxSection = podiumSection === 'all' || podiumSection === 'box';
+  const showGallerySection = podiumSection === 'all' || podiumSection === 'gallery';
+
   return (
     <div className={`h-screen w-screen overflow-hidden flex flex-col font-sans transition-colors duration-150 ${themeClasses}`}>
-      
       {/* Top Lectern HUD */}
-      <header className="px-3 sm:px-6 py-2 sm:py-3 border-b border-slate-800 bg-slate-900/90 flex items-center justify-between shadow-md relative z-20">
-        <div className="flex items-center space-x-2 sm:space-x-4">
-          <div className="flex items-center space-x-1.5 sm:space-x-2 text-indigo-400 font-black tracking-tight text-sm sm:text-lg">
-            <Scale className="w-4 h-4 sm:w-5 sm:h-5 text-indigo-400 shrink-0" />
-            <span>EMPANEL</span>
+      <header
+        className={`px-3 sm:px-6 py-2 sm:py-2.5 border-b flex items-center justify-between gap-2 shadow-md relative z-20 ${
+          highContrastLight ? 'bg-white border-slate-300' : 'bg-slate-900/95 border-slate-800'
+        }`}
+      >
+        <div className="flex items-center space-x-2 sm:space-x-3 min-w-0">
+          <div className="flex items-center space-x-1.5 text-indigo-500 font-black tracking-tight text-sm sm:text-lg shrink-0">
+            <Scale className="w-4 h-4 sm:w-5 sm:h-5 shrink-0" />
+            <span className="hidden sm:inline">EMPANEL</span>
           </div>
 
-          <div className="hidden sm:flex items-center space-x-2 px-3 py-1 bg-slate-800 border border-slate-700 rounded-lg text-xs font-medium text-slate-300">
-            <span className="truncate max-w-[20rem]">{activeCase.name}</span>
-            <span className="text-slate-500">•</span>
-            <span className="font-mono text-indigo-300">{jurors.length} Jury Pool</span>
+          {/* Section Switcher: All / Jury Box / Pool */}
+          <div
+            className={`flex items-center p-0.5 rounded-lg border text-[11px] font-semibold ${
+              highContrastLight ? 'bg-slate-100 border-slate-300' : 'bg-slate-950 border-slate-800'
+            }`}
+          >
+            {(['all', 'box', 'gallery'] as const).map(mode => (
+              <button
+                key={mode}
+                type="button"
+                onClick={() => setPodiumSection(mode)}
+                className={`px-2 py-1 rounded-md transition-colors ${
+                  podiumSection === mode
+                    ? 'bg-indigo-600 text-white'
+                    : highContrastLight
+                    ? 'text-slate-600 hover:text-slate-900'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                {mode === 'all' ? 'All' : mode === 'box' ? `Box (${seatedPanel.panel.length})` : `Pool (${jurors.length})`}
+              </button>
+            ))}
           </div>
         </div>
 
         {/* Sync Status Badge & Action Controls */}
-        <div className="flex items-center space-x-1.5 sm:space-x-3">
-          <div className="flex items-center space-x-1.5 px-2 sm:px-3 py-1 bg-slate-800/80 border border-slate-700/80 rounded-lg text-[11px] sm:text-xs font-mono">
+        <div className="flex items-center space-x-1.5 sm:space-x-2 shrink-0">
+          <div
+            className={`flex items-center space-x-1.5 px-2 py-1 border rounded-lg text-[11px] font-mono ${
+              highContrastLight ? 'bg-slate-100 border-slate-300 text-slate-800' : 'bg-slate-800/80 border-slate-700/80 text-slate-300'
+            }`}
+          >
             <span
-              className={`w-2 h-2 sm:w-2.5 sm:h-2.5 rounded-full ${
+              className={`w-2 h-2 rounded-full ${
                 syncStatus === 'connected_p2p'
-                  ? 'bg-emerald-400 animate-pulse'
+                  ? 'bg-emerald-500 animate-pulse'
                   : syncStatus === 'connected_relay'
                   ? 'bg-amber-400'
                   : syncStatus === 'reconnecting'
@@ -190,81 +268,94 @@ export const PodiumView: React.FC = () => {
                   : 'bg-slate-500'
               }`}
             />
-            <span className="text-slate-300">
+            <span>
               {syncStatus === 'connected_p2p'
-                ? `Direct`
+                ? 'Direct'
                 : syncStatus === 'connected_relay'
-                ? `Relay`
+                ? 'Relay'
                 : syncStatus === 'reconnecting'
-                ? 'Reconnecting...'
-                : 'Offline'}
+                ? 'Syncing...'
+                : 'Local'}
             </span>
           </div>
 
-          {/* Contrast Mode Toggle */}
-          {/* <button
+          {/* High-Contrast Lectern Light Mode Toggle */}
+          <button
+            type="button"
             onClick={() => setHighContrastLight(!highContrastLight)}
-            title="Toggle High-Contrast Light Mode"
-            className="p-2 rounded-lg bg-slate-800 hover:bg-slate-750 border border-slate-700 text-slate-300 transition-colors"
+            title="Toggle High-Contrast Lectern Light Mode"
+            className={`p-1.5 sm:p-2 rounded-lg border transition-colors ${
+              highContrastLight
+                ? 'bg-slate-200 border-slate-300 text-slate-800'
+                : 'bg-slate-800 hover:bg-slate-750 border-slate-700 text-slate-300'
+            }`}
           >
-            {highContrastLight ? <Moon className="w-4 h-4" /> : <Sun className="w-4 h-4 text-amber-400" />}
-          </button> */}
+            {highContrastLight ? <Moon className="w-3.5 h-3.5" /> : <Sun className="w-3.5 h-3.5 text-amber-400" />}
+          </button>
 
           {/* Switch to Second Chair Table Console */}
           <button
+            type="button"
             onClick={() => changeSyncRole('second_chair')}
             title="Switch to Second Chair Table Console"
-            className="flex items-center space-x-1.5 px-2.5 py-1.5 rounded-lg bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-500/40 text-indigo-300 text-xs font-semibold transition-colors"
+            className="flex items-center space-x-1 px-2 sm:px-2.5 py-1.5 rounded-lg bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-500/40 text-indigo-400 text-xs font-semibold transition-colors"
           >
-            <LayoutGrid className="w-3.5 h-3.5 text-indigo-400" />
-            <span className="hidden sm:inline">Table Console</span>
+            <LayoutGrid className="w-3.5 h-3.5" />
+            <span className="hidden md:inline">Table Console</span>
           </button>
 
           {/* Fullscreen Button */}
           <button
+            type="button"
             onClick={toggleFullscreen}
             title="Toggle Fullscreen"
-            className="p-2 rounded-lg bg-slate-800 hover:bg-slate-750 border border-slate-700 text-slate-300 transition-colors"
+            className={`hidden sm:inline-flex p-2 rounded-lg border transition-colors ${
+              highContrastLight
+                ? 'bg-slate-200 border-slate-300 text-slate-800'
+                : 'bg-slate-800 hover:bg-slate-750 border-slate-700 text-slate-300'
+            }`}
           >
-            {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
+            {isFullscreen ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
           </button>
 
           {/* Disconnect Button */}
           <button
+            type="button"
             onClick={() => {
               if (confirm('Disconnect this viewer session and return to table console?')) {
                 disconnectSync();
               }
             }}
             title="Disconnect viewer session"
-            className="flex items-center space-x-1.5 px-2.5 py-1.5 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/40 text-rose-300 text-xs font-semibold transition-colors"
+            className="flex items-center space-x-1 px-2 sm:px-2.5 py-1.5 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/40 text-rose-400 text-xs font-semibold transition-colors"
           >
-            <Unlink className="w-3.5 h-3.5 text-rose-400" />
-            <span className="hidden sm:inline">Disconnect</span>
+            <Unlink className="w-3.5 h-3.5" />
+            <span className="hidden md:inline">Disconnect</span>
           </button>
         </div>
       </header>
 
-      {/* Real-time Second Chair Prompter / Whisper Alert Banner (Absolute Overlay) */}
+      {/* Real-time Second Chair Prompter / Whisper Alert Banner */}
       {activeWhisper && !activeWhisper.dismissed && (
-        <div className="absolute top-16 left-4 right-4 md:left-8 md:right-8 z-40 max-w-4xl mx-auto px-6 py-4 bg-gradient-to-r from-amber-600 via-amber-500 to-amber-600 text-slate-950 shadow-2xl rounded-2xl flex items-start sm:items-center justify-between gap-4 border-2 border-amber-300 animate-in slide-in-from-top-4 duration-200">
-          <div className="flex items-start sm:items-center space-x-3.5 flex-1 min-w-0">
-            <div className="p-2.5 bg-slate-950/20 rounded-xl flex-shrink-0 mt-0.5 sm:mt-0">
-              <MessageSquare className="w-6 h-6 text-slate-950 font-bold" />
+        <div className="absolute top-14 left-3 right-3 md:left-8 md:right-8 z-40 max-w-4xl mx-auto px-4 sm:px-6 py-3.5 bg-gradient-to-r from-amber-500 via-amber-400 to-amber-500 text-slate-950 shadow-2xl rounded-2xl flex items-start sm:items-center justify-between gap-3 border-2 border-amber-200 animate-in slide-in-from-top-4 duration-200">
+          <div className="flex items-start sm:items-center space-x-3 flex-1 min-w-0">
+            <div className="p-2 bg-slate-950/15 rounded-xl flex-shrink-0">
+              <MessageSquare className="w-5 h-5 text-slate-950 font-bold" />
             </div>
             <div className="flex-1 min-w-0">
-              <div className="text-[11px] font-black uppercase tracking-wider text-slate-900/80">
-                Message from Second Chair
+              <div className="text-[10px] font-black uppercase tracking-wider text-slate-900/80">
+                Message from {activeWhisper.author || 'Counsel Table'}
               </div>
-              <div className="text-lg sm:text-xl font-extrabold tracking-tight text-slate-950 break-words whitespace-normal leading-snug">
+              <div className="text-base sm:text-xl font-extrabold tracking-tight text-slate-950 break-words whitespace-normal leading-snug">
                 {activeWhisper.text}
               </div>
             </div>
           </div>
 
           <button
+            type="button"
             onClick={() => dismissWhisper(activeWhisper.id)}
-            className="px-4 py-2 bg-slate-950 hover:bg-slate-900 text-amber-300 font-bold text-xs rounded-xl shadow-md transition-all flex items-center gap-1.5 flex-shrink-0"
+            className="px-3.5 py-2 bg-slate-950 hover:bg-slate-900 text-amber-300 font-bold text-xs rounded-xl shadow-md transition-all flex items-center gap-1.5 flex-shrink-0"
           >
             <span>Dismiss</span>
             <span className="font-mono text-[10px] opacity-70 bg-slate-800 px-1.5 py-0.5 rounded hidden sm:inline">
@@ -274,121 +365,259 @@ export const PodiumView: React.FC = () => {
         </div>
       )}
 
-      {/* Active Group Question Banner */}
+      {/* Active Group Question Banner (Synced Live from Counsel Table) */}
       {activeQuestion && (
-        <div className="px-6 py-2.5 bg-indigo-950/40 border-b border-indigo-500/30 flex items-center justify-between">
-          <div className="flex items-center space-x-3">
-            <span className="px-2.5 py-1 bg-indigo-500/20 text-indigo-300 border border-indigo-500/40 rounded-lg text-xs font-mono font-bold">
+        <div
+          className={`px-4 sm:px-6 py-2.5 border-b flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${
+            highContrastLight
+              ? 'bg-indigo-50 border-indigo-200 text-slate-900'
+              : 'bg-indigo-950/50 border-indigo-500/30 text-slate-100'
+          }`}
+        >
+          <div className="flex items-center space-x-2.5 min-w-0">
+            <span className="px-2 py-0.5 bg-indigo-600 text-white rounded-md text-xs font-mono font-bold shrink-0">
               Q{activeQuestion.order || 1}
             </span>
-            <span className="text-base font-bold text-slate-100">
+            <span className="text-xs sm:text-sm md:text-base font-bold leading-snug">
               {activeQuestion.text}
             </span>
           </div>
 
-          <div className="flex items-center space-x-2 px-3 py-1 bg-amber-500/20 border border-amber-400/50 rounded-xl text-amber-200 text-sm font-bold animate-pulse">
-            <Hand className="w-4 h-4 fill-amber-300 text-amber-950" />
+          <div className="flex items-center space-x-1.5 px-3 py-1 bg-amber-500 text-slate-950 rounded-xl text-xs sm:text-sm font-black shrink-0 self-start sm:self-auto">
+            <Hand className="w-3.5 h-3.5 fill-slate-950" />
             <span>{totalRaisedHands} Raised Hands</span>
           </div>
         </div>
       )}
 
-      {/* Main Jury Pool Gallery Canvas */}
-      <main className="flex-1 overflow-y-auto p-2 sm:p-4 md:p-6 space-y-2.5 sm:space-y-3.5 md:space-y-5">
-        {/* Gallery Rows with optional aisle */}
-        <div className="space-y-2 sm:space-y-2.5 md:space-y-4">
-          {rowsData.map((row) => (
-            <div key={row.rowNumber} className="space-y-1">
-
-              <div className="flex items-stretch gap-1 sm:gap-2 md:gap-3 overflow-x-auto pb-1">
-                {(() => {
-                  let colOffset = 0;
-                  return splits.map((bankWidth, bankIdx) => {
-                    const bankJurors = row.jurors.slice(colOffset, colOffset + bankWidth);
-                    const isLastBank = bankIdx === splits.length - 1;
-                    colOffset += bankWidth;
-
-                    return (
-                      <React.Fragment key={bankIdx}>
-                        {/* Bank Grid */}
-                        <div
-                          className="flex-1 grid gap-1 sm:gap-1.5 md:gap-3 min-w-0 md:min-w-[280px]"
-                          style={{
-                            gridTemplateColumns: isMobile
-                              ? `repeat(${bankWidth}, minmax(0, 1fr))`
-                              : `repeat(${bankWidth}, minmax(130px, 1fr))`
-                          }}
-                        >
-                          {bankJurors.map((juror, cIdx) => {
-                            if (!juror) {
-                              return (
-                                <div
-                                  key={`empty-${cIdx}`}
-                                  className="min-h-[46px] sm:min-h-[54px] md:min-h-[160px] border border-dashed border-slate-850 rounded-xl md:rounded-2xl bg-slate-950/20"
-                                />
-                              );
-                            }
-
-                            const seatLabel = juror.seatNumber !== undefined
-                              ? (juror.isAlternate ? `Alt ${juror.seatNumber}` : `Seat ${juror.seatNumber}`)
-                              : `Pool`;
-
-                            return (
-                              <PodiumJurorCard
-                                key={juror.id}
-                                juror={juror}
-                                seatLabel={seatLabel}
-                                isAlternate={juror.isAlternate}
-                                activeQuestionId={activeQuestionId}
-                                onSelect={() => setSpotlightJurorId(juror.id)}
-                                isSelected={spotlightJurorId === juror.id}
-                              />
-                            );
-                          })}
-                        </div>
-
-                        {/* Center Walkway Aisle */}
-                        {!isLastBank && (
-                          <div className="flex flex-col items-center justify-center px-0.5 sm:px-1 md:px-2 select-none shrink-0">
-                            <div className="h-full border-r border-dashed border-slate-700/60 md:border-r-2 md:border-slate-700/50" />
-                            <span className="hidden md:inline text-[9px] font-mono tracking-widest text-slate-500 uppercase rotate-90 my-2">
-                              Aisle
-                            </span>
-                            <div className="h-full border-r border-dashed border-slate-700/60 md:border-r-2 md:border-slate-700/50" />
-                          </div>
-                        )}
-                      </React.Fragment>
-                    );
-                  });
-                })()}
+      {/* Main Lectern Canvas */}
+      <main className="flex-1 overflow-y-auto p-3 sm:p-4 md:p-6 space-y-5">
+        {/* SECTION 1: PROSPECTIVE JURY BOX & ALTERNATES */}
+        {showBoxSection && (seatedPanel.panel.length > 0 || seatedPanel.alts.length > 0) && (
+          <section
+            className={`rounded-2xl border p-3 sm:p-4 space-y-3 ${
+              highContrastLight ? 'bg-white border-slate-300 shadow-sm' : 'bg-slate-900/70 border-slate-800'
+            }`}
+          >
+            <div className="flex items-center justify-between">
+              <div className="flex items-center space-x-2">
+                <Users className="w-4 h-4 text-indigo-500" />
+                <h2 className="text-xs sm:text-sm font-bold uppercase tracking-wider">
+                  Prospective Jury Box ({seatedPanel.panel.length} of {boxSize} Seated
+                  {alternateCount > 0 ? ` • ${seatedPanel.alts.length}/${alternateCount} Alt` : ''})
+                </h2>
               </div>
             </div>
-          ))}
-        </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
+              {seatedPanel.panel.map(juror => (
+                <PodiumJurorCard
+                  key={`box-${juror.id}`}
+                  juror={juror}
+                  caseType={activeCase.caseType}
+                  highContrastLight={highContrastLight}
+                  compactListMode={isMobile}
+                  seatLabel={`Seat ${juror.seatNumber}`}
+                  isAlternate={false}
+                  activeQuestionId={activeQuestionId}
+                  onSelect={() => setSpotlightJurorId(juror.id)}
+                  isSelected={spotlightJurorId === juror.id}
+                />
+              ))}
+              {seatedPanel.alts.map(juror => (
+                <PodiumJurorCard
+                  key={`alt-${juror.id}`}
+                  juror={juror}
+                  caseType={activeCase.caseType}
+                  highContrastLight={highContrastLight}
+                  compactListMode={isMobile}
+                  seatLabel={`Alt ${juror.seatNumber}`}
+                  isAlternate={true}
+                  activeQuestionId={activeQuestionId}
+                  onSelect={() => setSpotlightJurorId(juror.id)}
+                  isSelected={spotlightJurorId === juror.id}
+                />
+              ))}
+            </div>
+          </section>
+        )}
+
+        {/* SECTION 2: VENIRE POOL (Readable 2-col card deck on mobile; Courtroom Bench Map on tablet/desktop) */}
+        {showGallerySection && (
+          <section className="space-y-3">
+            <div className="flex items-center justify-between px-1">
+              <h2 className="text-xs sm:text-sm font-bold uppercase tracking-wider opacity-80">
+                {isMobile ? `Venire Jury Pool (${jurors.length})` : `Courtroom Gallery Bench Map (${jurors.length})`}
+              </h2>
+            </div>
+
+            {isMobile ? (
+              <div className="grid grid-cols-2 gap-2.5">
+                {slotJurors
+                  .filter((j): j is Juror => j !== null)
+                  .map(juror => {
+                    const seatLabel =
+                      juror.seatNumber !== undefined
+                        ? juror.isAlternate
+                          ? `Alt ${juror.seatNumber}`
+                          : `Seat ${juror.seatNumber}`
+                        : 'Pool';
+                    return (
+                      <PodiumJurorCard
+                        key={juror.id}
+                        juror={juror}
+                        caseType={activeCase.caseType}
+                        highContrastLight={highContrastLight}
+                        compactListMode={true}
+                        seatLabel={seatLabel}
+                        isAlternate={juror.isAlternate}
+                        activeQuestionId={activeQuestionId}
+                        onSelect={() => setSpotlightJurorId(juror.id)}
+                        isSelected={spotlightJurorId === juror.id}
+                      />
+                    );
+                  })}
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {rowsData.map(row => (
+                  <div key={row.rowNumber} className="flex items-stretch gap-2.5 overflow-x-auto pb-1">
+                    {(() => {
+                      let colOffset = 0;
+                      return splits.map((bankWidth, bankIdx) => {
+                        const bankJurors = row.jurors.slice(colOffset, colOffset + bankWidth);
+                        const isLastBank = bankIdx === splits.length - 1;
+                        colOffset += bankWidth;
+
+                        return (
+                          <React.Fragment key={bankIdx}>
+                            <div
+                              className="flex-1 grid gap-2.5 min-w-[280px]"
+                              style={{
+                                gridTemplateColumns: `repeat(${bankWidth}, minmax(130px, 1fr))`,
+                              }}
+                            >
+                              {bankJurors.map((juror, cIdx) => {
+                                if (!juror) {
+                                  return (
+                                    <div
+                                      key={`empty-${cIdx}`}
+                                      className={`min-h-[142px] border border-dashed rounded-2xl ${
+                                        highContrastLight
+                                          ? 'border-slate-300 bg-slate-200/40'
+                                          : 'border-slate-800 bg-slate-950/20'
+                                      }`}
+                                    />
+                                  );
+                                }
+
+                                const seatLabel =
+                                  juror.seatNumber !== undefined
+                                    ? juror.isAlternate
+                                      ? `Alt ${juror.seatNumber}`
+                                      : `Seat ${juror.seatNumber}`
+                                    : 'Pool';
+
+                                return (
+                                  <PodiumJurorCard
+                                    key={juror.id}
+                                    juror={juror}
+                                    caseType={activeCase.caseType}
+                                    highContrastLight={highContrastLight}
+                                    seatLabel={seatLabel}
+                                    isAlternate={juror.isAlternate}
+                                    activeQuestionId={activeQuestionId}
+                                    onSelect={() => setSpotlightJurorId(juror.id)}
+                                    isSelected={spotlightJurorId === juror.id}
+                                  />
+                                );
+                              })}
+                            </div>
+
+                            {!isLastBank && (
+                              <div className="flex flex-col items-center justify-center px-1.5 select-none shrink-0">
+                                <div className="h-full border-r-2 border-dashed border-slate-700/50" />
+                                <span className="text-[9px] font-mono tracking-widest text-slate-500 uppercase rotate-90 my-2">
+                                  Aisle
+                                </span>
+                                <div className="h-full border-r-2 border-dashed border-slate-700/50" />
+                              </div>
+                            )}
+                          </React.Fragment>
+                        );
+                      });
+                    })()}
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+        )}
       </main>
+
+      {/* Two-Way Silent Reply Bar (Podium -> Counsel Table) */}
+      {(syncStatus === 'connected_p2p' || syncStatus === 'connected_relay') && (
+        <form
+          onSubmit={handleReplySend}
+          className={`px-3 sm:px-6 py-2 border-t flex items-center gap-2 text-xs z-20 ${
+            highContrastLight ? 'bg-white border-slate-300' : 'bg-slate-900 border-slate-800'
+          }`}
+        >
+          <div className="max-w-3xl mx-auto w-full flex items-center gap-2">
+            <MessageSquare className="w-4 h-4 text-indigo-400 shrink-0" />
+            <input
+              type="text"
+              value={replyText}
+              onChange={e => setReplyText(e.target.value)}
+              placeholder="Silent whisper back to counsel table..."
+              className={`flex-1 min-w-0 rounded-lg px-3 py-1.5 border outline-none ${
+                highContrastLight
+                  ? 'bg-slate-100 border-slate-300 text-slate-900 focus:border-indigo-600'
+                  : 'bg-slate-950 border-slate-700 text-slate-200 focus:border-indigo-500'
+              }`}
+            />
+            <button
+              type="submit"
+              disabled={!replyText.trim()}
+              className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-30 text-white font-semibold rounded-lg flex items-center gap-1 shrink-0"
+            >
+              {replySent ? <Check className="w-3.5 h-3.5" /> : <Send className="w-3.5 h-3.5" />}
+              <span className="hidden sm:inline">Whisper Table</span>
+            </button>
+          </div>
+        </form>
+      )}
 
       {/* Hot-Seat Spotlight Dossier Modal */}
       {spotlightJuror && (
-        <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-end">
-          <div className="bg-slate-900 border-l border-slate-750 w-full max-w-lg h-full flex flex-col shadow-2xl animate-in slide-in-from-right duration-200">
-            {/* Header */}
-            <div className="p-6 border-b border-slate-800 flex items-center justify-between bg-slate-900/60">
-              <div className="flex items-center gap-3">
-                <div className="font-mono text-3xl font-black text-indigo-400 bg-slate-800/80 px-3 py-1.5 rounded-xl border border-slate-700">
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-end"
+          onClick={() => setSpotlightJurorId(null)}
+        >
+          <div
+            onClick={e => e.stopPropagation()}
+            className="bg-slate-900 text-slate-100 border-l border-slate-750 w-full max-w-lg h-full flex flex-col shadow-2xl animate-in slide-in-from-right duration-200"
+          >
+            <div className="p-5 sm:p-6 border-b border-slate-800 flex items-center justify-between bg-slate-900/60">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="font-mono text-2xl sm:text-3xl font-black text-indigo-400 bg-slate-800/80 px-3 py-1.5 rounded-xl border border-slate-700 shrink-0">
                   #{spotlightJuror.jurorNumber}
                 </div>
-                <div>
-                  <h2 className="text-xl font-bold text-slate-100">
+                <div className="min-w-0">
+                  <h2 className="text-lg sm:text-xl font-bold text-slate-100 truncate">
                     {spotlightJuror.fullName}
                   </h2>
                   <p className="text-xs text-slate-400">
                     {spotlightJuror.seatNumber !== undefined
-                      ? (spotlightJuror.isAlternate ? `Alternate ${spotlightJuror.seatNumber}` : `Panel Seat ${spotlightJuror.seatNumber}`)
+                      ? spotlightJuror.isAlternate
+                        ? `Alternate ${spotlightJuror.seatNumber}`
+                        : `Panel Seat ${spotlightJuror.seatNumber}`
                       : 'Jury Pool'}
                   </p>
                 </div>
               </div>
               <button
+                type="button"
                 onClick={() => setSpotlightJurorId(null)}
                 className="p-2 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800 transition-colors"
               >
@@ -396,37 +625,36 @@ export const PodiumView: React.FC = () => {
               </button>
             </div>
 
-            {/* Content */}
-            <div className="flex-1 overflow-y-auto p-6 space-y-6">
-              {/* Second Chair Plan to Strike Alert Banner */}
-              {((spotlightJuror.strikeIntent && spotlightJuror.strikeIntent !== 'none') || spotlightJuror.strikeIntentNote) && (
-                <div className={`p-4 rounded-xl border flex flex-col gap-2 ${
-                  spotlightJuror.strikeIntent === 'strike_cause'
-                    ? 'bg-amber-950/40 border-amber-500/50 text-amber-200'
-                    : spotlightJuror.strikeIntent === 'strike_peremptory'
-                    ? 'bg-blue-950/40 border-blue-500/50 text-blue-200'
-                    : 'bg-slate-900 border-slate-750 text-slate-200'
-                }`}>
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-black uppercase tracking-wider flex items-center gap-1.5">
-                      {spotlightJuror.strikeIntent === 'strike_cause' ? (
-                        <>
-                          <ShieldAlert className="w-4 h-4 text-amber-400" />
-                          <span>Second Chair Plan: Strike For Cause</span>
-                        </>
-                      ) : spotlightJuror.strikeIntent === 'strike_peremptory' ? (
-                        <>
-                          <Gavel className="w-4 h-4 text-blue-400" />
-                          <span>Second Chair Plan: Peremptory Strike</span>
-                        </>
-                      ) : (
-                        <>
-                          <Gavel className="w-4 h-4 text-slate-400" />
-                          <span>Second Chair Strike Assessment Notes</span>
-                        </>
-                      )}
-                    </span>
-                  </div>
+            <div className="flex-1 overflow-y-auto p-5 sm:p-6 space-y-5">
+              {((spotlightJuror.strikeIntent && spotlightJuror.strikeIntent !== 'none') ||
+                spotlightJuror.strikeIntentNote) && (
+                <div
+                  className={`p-4 rounded-xl border flex flex-col gap-2 ${
+                    spotlightJuror.strikeIntent === 'strike_cause'
+                      ? 'bg-amber-950/40 border-amber-500/50 text-amber-200'
+                      : spotlightJuror.strikeIntent === 'strike_peremptory'
+                      ? 'bg-blue-950/40 border-blue-500/50 text-blue-200'
+                      : 'bg-slate-900 border-slate-750 text-slate-200'
+                  }`}
+                >
+                  <span className="text-xs font-black uppercase tracking-wider flex items-center gap-1.5">
+                    {spotlightJuror.strikeIntent === 'strike_cause' ? (
+                      <>
+                        <ShieldAlert className="w-4 h-4 text-amber-400" />
+                        <span>Second Chair Plan: Strike For Cause</span>
+                      </>
+                    ) : spotlightJuror.strikeIntent === 'strike_peremptory' ? (
+                      <>
+                        <Gavel className="w-4 h-4 text-blue-400" />
+                        <span>Second Chair Plan: Peremptory Strike</span>
+                      </>
+                    ) : (
+                      <>
+                        <Gavel className="w-4 h-4 text-slate-400" />
+                        <span>Second Chair Strike Assessment Notes</span>
+                      </>
+                    )}
+                  </span>
                   {spotlightJuror.strikeIntentNote && (
                     <p className="text-xs italic bg-slate-900/80 p-2.5 rounded-lg border border-slate-800 text-slate-200 leading-relaxed">
                       "{spotlightJuror.strikeIntentNote}"
@@ -435,7 +663,6 @@ export const PodiumView: React.FC = () => {
                 </div>
               )}
 
-              {/* Demographics Card */}
               <div className="bg-slate-950/60 border border-slate-800 rounded-xl p-4 space-y-3">
                 <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
                   <User className="w-4 h-4 text-indigo-400" />
@@ -473,7 +700,6 @@ export const PodiumView: React.FC = () => {
                 </div>
               </div>
 
-              {/* Second Chair Notes */}
               {spotlightJuror.notes && (
                 <div className="bg-slate-950/60 border border-slate-800 rounded-xl p-4 space-y-2">
                   <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
@@ -486,7 +712,6 @@ export const PodiumView: React.FC = () => {
                 </div>
               )}
 
-              {/* Group Question Response History */}
               <div className="bg-slate-950/60 border border-slate-800 rounded-xl p-4 space-y-3">
                 <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
                   <Hand className="w-4 h-4 text-emerald-400" />
@@ -516,7 +741,7 @@ export const PodiumView: React.FC = () => {
                           )}
                         </div>
                         <span
-                          className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
+                          className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase shrink-0 ${
                             isYes ? 'bg-amber-400 text-slate-950 font-black' : 'bg-slate-800 text-slate-500'
                           }`}
                         >
@@ -529,9 +754,9 @@ export const PodiumView: React.FC = () => {
               </div>
             </div>
 
-            {/* Footer */}
             <div className="p-4 border-t border-slate-800 bg-slate-950 text-right">
               <button
+                type="button"
                 onClick={() => setSpotlightJurorId(null)}
                 className="px-4 py-2 bg-slate-800 hover:bg-slate-750 text-slate-200 text-xs font-semibold rounded-lg transition-colors"
               >

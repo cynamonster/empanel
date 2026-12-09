@@ -31,6 +31,25 @@ export class VoirDireDatabase extends Dexie {
 
 export const db = new VoirDireDatabase();
 
+/**
+ * Requests browser persistent storage so Safari/iPadOS ITP and Chromium storage
+ * pressure do not evict confidential trial data between pre-trial prep and trial day.
+ */
+export async function ensurePersistentStorage(): Promise<boolean> {
+  try {
+    if (typeof navigator !== 'undefined' && navigator.storage?.persist) {
+      const alreadyPersisted = navigator.storage.persisted
+        ? await navigator.storage.persisted()
+        : false;
+      if (alreadyPersisted) return true;
+      return await navigator.storage.persist();
+    }
+  } catch (e) {
+    // Non-fatal in restricted/iframe contexts
+  }
+  return false;
+}
+
 export async function getSavedViewerPin(): Promise<string | null> {
   try {
     const setting = await db.appSettings.get('viewerPin');

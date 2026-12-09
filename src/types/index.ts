@@ -8,6 +8,19 @@ export type JurorStatus =
   | 'cause_denied'      // Cause challenge raised but denied by judge
   | 'dismissed';        // Excused by court (hardship/etc.)
 
+/**
+ * Returns true if the juror has been eliminated from prospective service
+ * (peremptorily struck, excused for cause, or excused/dismissed by the court).
+ */
+export function isJurorEliminated(status: JurorStatus): boolean {
+  return (
+    status === 'struck_plaintiff' ||
+    status === 'struck_defense' ||
+    status === 'cause_granted' ||
+    status === 'dismissed'
+  );
+}
+
 export interface Juror {
   id: string;
   caseId: string;
@@ -110,6 +123,8 @@ export interface PeremptoryStrikeAction {
   jurorName: string;
   side: 'plaintiff_prosecution' | 'defense';
   round: number;
+  isAlternateStrike?: boolean;
+  author?: string;
   timestamp: number;
   notes?: string;
 }
@@ -117,6 +132,7 @@ export interface PeremptoryStrikeAction {
 export interface WhisperMessage {
   id: string;
   sender: 'second_chair' | 'podium' | 'host';
+  author?: string;
   text: string;
   timestamp: number;
   priority?: 'normal' | 'urgent';
@@ -130,6 +146,7 @@ export type SyncRole = 'host' | 'second_chair' | 'podium' | 'viewer' | null;
 export interface ConnectedPeer {
   id: string;
   role: 'host' | 'second_chair' | 'podium' | 'viewer';
+  displayName?: string;
   joinedAt: number;
 }
 

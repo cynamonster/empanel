@@ -80,52 +80,57 @@ export const Navbar: React.FC<NavbarProps> = ({
     };
   }, [lastSyncActivity]);
 
-  // Peremptory strikes stats (supports soft cap and court-granted supplemental strikes)
-  const plaintiffStrikesUsed = peremptoryStrikes.filter(s => s.side === 'plaintiff_prosecution').length;
-  const defenseStrikesUsed = peremptoryStrikes.filter(s => s.side === 'defense').length;
+  // Peremptory strikes stats (main panel strikes; supports soft cap and supplemental strikes)
+  const plaintiffStrikesUsed = peremptoryStrikes.filter(
+    s => s.side === 'plaintiff_prosecution' && !s.isAlternateStrike
+  ).length;
+  const defenseStrikesUsed = peremptoryStrikes.filter(
+    s => s.side === 'defense' && !s.isAlternateStrike
+  ).length;
   const pAllowed = activeCase?.plaintiffStrikesAllowed || 3;
   const dAllowed = activeCase?.defenseStrikesAllowed || 3;
   const pRemaining = pAllowed - plaintiffStrikesUsed;
   const dRemaining = dAllowed - defenseStrikesUsed;
 
   return (
-    <header data-navbar="true" className="bg-slate-900 border-b border-slate-800 text-slate-100 px-2 sm:px-4 py-2.5 flex items-center justify-between shadow-md relative z-30">
+    <header data-navbar="true" className="no-print bg-slate-900 border-b border-slate-800 text-slate-100 px-2 sm:px-4 py-2 flex items-center justify-between gap-1.5 shadow-md relative z-30">
       {/* Brand & Case Selector */}
-      <div className="flex items-center space-x-2 sm:space-x-4 flex-shrink-0">
+      <div className="flex items-center space-x-1.5 sm:space-x-3 min-w-0 flex-shrink">
         <button
           onClick={onReturnToLanding}
-          className="flex items-center space-x-2 text-indigo-400 font-bold tracking-tight text-lg hover:opacity-85 transition-opacity"
+          className="flex items-center space-x-2 text-indigo-400 font-bold tracking-tight text-lg hover:opacity-85 transition-opacity flex-shrink-0"
           title="Return to Empanel Landing Page"
         >
           <div className="p-1.5 bg-indigo-500/20 border border-indigo-500/30 rounded-lg">
-            <Scale className="w-5 h-5 text-indigo-400" />
+            <Scale className="w-4 h-4 sm:w-5 sm:h-5 text-indigo-400" />
           </div>
-          <span className="hidden sm:inline bg-gradient-to-r from-indigo-300 to-indigo-100 bg-clip-text text-transparent">
+          <span className="hidden md:inline bg-gradient-to-r from-indigo-300 to-indigo-100 bg-clip-text text-transparent">
             EMPANEL
           </span>
         </button>
 
-        {/* Case Dropdown (Hidden on mobile screen sizes) */}
-        <div className="relative hidden sm:block">
+        {/* Case Dropdown (Accessible on all viewports including mobile & iPad) */}
+        <div className="relative min-w-0">
           <button
+            data-tour="case-switcher-btn"
             onClick={() => {
               if (syncRole !== 'second_chair') {
                 setShowCaseMenu(!showCaseMenu);
               }
             }}
             disabled={syncRole === 'second_chair'}
-            className="flex items-center space-x-2 px-3 py-1.5 bg-slate-800 hover:bg-slate-750 border border-slate-700 rounded-lg text-sm font-medium transition-colors disabled:cursor-default"
+            className="flex items-center space-x-1.5 px-2 sm:px-3 py-1.5 bg-slate-800 hover:bg-slate-750 border border-slate-700 rounded-lg text-xs sm:text-sm font-medium transition-colors disabled:cursor-default max-w-[9.5rem] sm:max-w-[16rem] lg:max-w-[26rem]"
             title={syncRole === 'second_chair' ? 'Shared courtroom trial (Active case controlled by host)' : 'Select or switch court case'}
           >
-            <span className="truncate max-w-[30rem] text-slate-200">
+            <span className="truncate text-slate-200">
               {activeCase?.name || 'Select Case'}
             </span>
             {syncRole === 'second_chair' ? (
-              <span className="text-[10px] bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 px-1.5 py-0.5 rounded font-mono font-medium">
+              <span className="text-[10px] bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 px-1.5 py-0.5 rounded font-mono font-medium flex-shrink-0">
                 Synced
               </span>
             ) : (
-              <ChevronDown className="w-4 h-4 text-slate-400 flex-shrink-0" />
+              <ChevronDown className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-slate-400 flex-shrink-0" />
             )}
           </button>
 
@@ -206,28 +211,30 @@ export const Navbar: React.FC<NavbarProps> = ({
           </button>
         </div>
 
-        {/* Live Strike Tally Badge (Non-clickable indicator) */}
-        <div
+        {/* Live Strike Tally & Strategic Strike Console Trigger */}
+        <button
+          type="button"
           data-tour="strike-console-btn"
-          className="flex items-center space-x-1.5 sm:space-x-2 px-2 sm:px-3 py-1.5 bg-slate-800 border border-slate-700 rounded-lg text-xs flex-shrink-0 cursor-default select-none"
-          title="Peremptory Strikes Remaining (Prosecution / Defense)"
+          onClick={onOpenStrikeConsole}
+          className="flex items-center space-x-1 sm:space-x-2 px-2 sm:px-3 py-1.5 bg-slate-800 hover:bg-slate-750 border border-slate-700 hover:border-amber-500/50 rounded-lg text-xs flex-shrink-0 cursor-pointer transition-colors"
+          title="Open Strategic Strike Console, Cause Rulings & Batson Record"
         >
             <Gavel className="w-3.5 h-3.5 text-amber-400" />
-            <div className="flex items-center space-x-1.5 sm:space-x-2">
-              <span className="font-semibold text-slate-300 hidden md:inline">Strikes:</span>
+            <div className="flex items-center space-x-1 sm:space-x-2">
+              <span className="font-semibold text-slate-300 hidden xl:inline">Strikes:</span>
               {pRemaining < 0 ? (
                 <span
                   className="bg-amber-500/20 text-amber-300 border border-amber-500/40 px-1.5 py-0.5 rounded font-mono font-bold text-[11px]"
                   title={`${activeCase?.caseType === 'criminal' ? 'Prosecution' : 'Plaintiff'}: Extra (+${Math.abs(pRemaining)}) strikes granted by court`}
                 >
-                  {activeCase?.caseType === 'criminal' ? 'Pros' : 'P'}: Extra (+{Math.abs(pRemaining)})
+                  {activeCase?.caseType === 'criminal' ? 'Pros' : 'Plf'}: +{Math.abs(pRemaining)}
                 </span>
               ) : (
                 <span
                   className={`font-mono font-medium ${pRemaining === 0 ? 'text-amber-400 font-semibold' : 'text-rose-400'}`}
                   title={`${activeCase?.caseType === 'criminal' ? 'Prosecution' : 'Plaintiff'} Remaining: ${pRemaining} of ${pAllowed}${pRemaining === 0 ? ' (0 remaining, next is excess)' : ''}`}
                 >
-                  {activeCase?.caseType === 'criminal' ? 'Pros' : 'P'}: {pRemaining}/{pAllowed}
+                  {activeCase?.caseType === 'criminal' ? 'Pros' : 'Plf'}: {pRemaining}/{pAllowed}
                 </span>
               )}
               <span className="text-slate-600">|</span>
@@ -236,7 +243,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                   className="bg-amber-500/20 text-amber-300 border border-amber-500/40 px-1.5 py-0.5 rounded font-mono font-bold text-[11px]"
                   title={`Defense: Extra (+${Math.abs(dRemaining)}) strikes granted by court`}
                 >
-                  Def: Extra (+{Math.abs(dRemaining)})
+                  Def: +{Math.abs(dRemaining)}
                 </span>
               ) : (
                 <span
@@ -247,7 +254,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                 </span>
               )}
             </div>
-          </div>
+        </button>
 
         {/* Group Question Mode Toggle */}
         <button

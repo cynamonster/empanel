@@ -1,4 +1,15 @@
 import React, { useState, useRef, useEffect } from 'react';
+import {
+  DndContext,
+  PointerSensor,
+  TouchSensor,
+  useSensor,
+  useSensors,
+  useDraggable,
+  useDroppable,
+  type DragEndEvent,
+} from '@dnd-kit/core';
+import { CSS } from '@dnd-kit/utilities';
 import { useCase } from '../../context/CaseContext';
 import { JurorCard } from './JurorCard';
 import { Tooltip } from '../common/Tooltip';
@@ -6,7 +17,6 @@ import {
   Users,
   Search,
   PlusCircle,
-  XCircle,
   ShieldCheck,
   ShieldAlert,
   Zap,
@@ -17,9 +27,73 @@ import {
   Plus,
   Minus,
   X,
-  Move
+  Move,
+  RotateCcw,
 } from 'lucide-react';
-import type { Juror } from '../../types';
+import { isJurorEliminated, type Juror } from '../../types';
+
+const TouchDraggableJuror: React.FC<{
+  jurorId: string;
+  disabled?: boolean;
+  children: React.ReactNode;
+}> = ({ jurorId, disabled, children }) => {
+  const { attributes, listeners, setNodeRef, transform, isDragging } = useDraggable({
+    id: `juror:${jurorId}`,
+    data: { jurorId },
+    disabled,
+  });
+
+  const style: React.CSSProperties | undefined = transform
+    ? {
+        transform: CSS.Translate.toString(transform),
+        zIndex: isDragging ? 50 : undefined,
+        opacity: isDragging ? 0.88 : undefined,
+      }
+    : undefined;
+
+  return (
+    <div ref={setNodeRef} style={style} {...listeners} {...attributes} className="w-full h-full touch-manipulation">
+      {children}
+    </div>
+  );
+};
+
+const TouchDroppableTarget: React.FC<{
+  dropId: string;
+  className?: string;
+  activeClassName?: string;
+  onClick?: () => void;
+  onHtmlDragOver?: (e: React.DragEvent) => void;
+  onHtmlDragLeave?: () => void;
+  onHtmlDrop?: (e: React.DragEvent) => void;
+  dataTour?: string;
+  children: React.ReactNode;
+}> = ({
+  dropId,
+  className = '',
+  activeClassName = 'ring-2 ring-indigo-400',
+  onClick,
+  onHtmlDragOver,
+  onHtmlDragLeave,
+  onHtmlDrop,
+  dataTour,
+  children,
+}) => {
+  const { isOver, setNodeRef } = useDroppable({ id: dropId });
+  return (
+    <div
+      ref={setNodeRef}
+      data-tour={dataTour}
+      onClick={onClick}
+      onDragOver={onHtmlDragOver}
+      onDragLeave={onHtmlDragLeave}
+      onDrop={onHtmlDrop}
+      className={`${className} ${isOver ? activeClassName : ''}`}
+    >
+      {children}
+    </div>
+  );
+};
 
 function getColumnSplits(totalCols: number, gutters: 'none' | '1'): number[] {
   if (gutters === 'none' || totalCols < 2) return [totalCols];
@@ -32,6 +106,7 @@ export const SeatingBoxView: React.FC = () => {
   const {
     activeCase,
     jurors,
+    activeQuestionId,
     assignSeat,
     unseatJuror,
     recordPeremptoryStrike,
@@ -44,6 +119,11 @@ export const SeatingBoxView: React.FC = () => {
     moveJurorToGallerySpot,
     peremptoryStrikes,
   } = useCase();
+
+  const sensors = useSensors(
+    useSensor(PointerSensor, { activationConstraint: { distance: 8 } }),
+    useSensor(TouchSensor, { activationConstraint: { delay: 180, tolerance: 8 } })
+  );
 
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<'all' | 'active' | 'positive' | 'negative' | 'struck'>('all');
@@ -77,9 +157,13 @@ export const SeatingBoxView: React.FC = () => {
   const gutters = (activeCase.galleryGutters === 'none' ? 'none' : '1') as 'none' | '1';
   const origin = activeCase.galleryOrigin || 'bottom-left';
 
-  // Peremptory strike tracking (supports soft cap and court-granted supplemental strikes)
-  const plaintiffStrikesUsed = peremptoryStrikes.filter(s => s.side === 'plaintiff_prosecution').length;
-  const defenseStrikesUsed = peremptoryStrikes.filter(s => s.side === 'defense').length;
+  // Peremptory strike tracking (segregates main panel strikes from alternate strikes)
+  const plaintiffStrikesUsed = peremptoryStrikes.filter(
+    s => s.side === 'plaintiff_prosecution' && !s.isAlternateStrike
+  ).length;
+  const defenseStrikesUsed = peremptoryStrikes.filter(
+    s => s.side === 'defense' && !s.isAlternateStrike
+  ).length;
   const pAllowed = activeCase.plaintiffStrikesAllowed ?? 3;
   const dAllowed = activeCase.defenseStrikesAllowed ?? 3;
   const pRemaining = pAllowed - plaintiffStrikesUsed;
@@ -134,12 +218,38 @@ export const SeatingBoxView: React.FC = () => {
 
     if (!textMatches) return false;
 
-    if (filter === 'active') return !j.status.startsWith('struck_') && j.status !== 'cause_granted';
+    if (filter === 'active') return !isJurorEliminated(j.status);
     if (filter === 'positive') return j.rating > 0;
     if (filter === 'negative') return j.rating < 0;
-    if (filter === 'struck') return j.status.startsWith('struck_') || j.status === 'cause_granted';
+    if (filter === 'struck') return isJurorEliminated(j.status);
 
     return true;
+  };
+
+  // Unified @dnd-kit Touch + Pointer drop handler
+  const handleDndKitDragEnd = (event: DragEndEvent) => {
+    const activeId = String(event.active.id);
+    const overId = event.over ? String(event.over.id) : null;
+    if (!activeId.startsWith('juror:') || !overId) return;
+    const sourceJurorId = activeId.slice('juror:'.length);
+
+    if (overId.startsWith('seat:') || overId.startsWith('alt:')) {
+      const isAlt = overId.startsWith('alt:');
+      const seatNum = parseInt(overId.split(':')[1], 10);
+      if (!isNaN(seatNum)) {
+        assignSeat(sourceJurorId, seatNum, isAlt);
+      }
+    } else if (overId.startsWith('gallery-juror:')) {
+      const targetJurorId = overId.slice('gallery-juror:'.length);
+      if (targetJurorId && targetJurorId !== sourceJurorId) {
+        reorderGalleryJurors(sourceJurorId, targetJurorId);
+      }
+    } else if (overId.startsWith('gallery-empty:')) {
+      const targetIdx = parseInt(overId.slice('gallery-empty:'.length), 10);
+      if (!isNaN(targetIdx)) {
+        moveJurorToGallerySpot(sourceJurorId, targetIdx);
+      }
+    }
   };
 
   // Drag and Drop handlers
@@ -252,19 +362,21 @@ export const SeatingBoxView: React.FC = () => {
     const juror = isAlt ? alternateMap.get(seatNum) : seatedMap.get(seatNum);
     const label = isAlt ? `Alt ${seatNum}` : `Juror ${seatNum}`;
     const slotKey = `${isAlt ? 'alt' : 'seat'}-${seatNum}`;
+    const dropKey = `${isAlt ? 'alt' : 'seat'}:${seatNum}`;
     const isOver = dragOverSeat === slotKey;
 
     if (juror) {
       const isDimmed = !matchesFilter(juror);
       return (
-        <div
+        <TouchDroppableTarget
           key={slotKey}
-          onDragOver={(e) => {
+          dropId={dropKey}
+          onHtmlDragOver={(e) => {
             e.preventDefault();
             setDragOverSeat(slotKey);
           }}
-          onDragLeave={() => setDragOverSeat(null)}
-          onDrop={(e) => {
+          onHtmlDragLeave={() => setDragOverSeat(null)}
+          onHtmlDrop={(e) => {
             e.preventDefault();
             handleSeatDrop(seatNum, isAlt);
           }}
@@ -277,13 +389,15 @@ export const SeatingBoxView: React.FC = () => {
             data-panel-card-id={juror.id}
             className="w-full h-full"
           >
-            <JurorCard
-              juror={juror}
-              seatLabel={label}
-              isDimmed={isDimmed}
-              isDraggable={true}
-              onDragStart={(e) => handleDragStart(e, juror.id)}
-            />
+            <TouchDraggableJuror jurorId={juror.id} disabled={Boolean(activeQuestionId)}>
+              <JurorCard
+                juror={juror}
+                seatLabel={label}
+                isDimmed={isDimmed}
+                isDraggable={true}
+                onDragStart={(e) => handleDragStart(e, juror.id)}
+              />
+            </TouchDraggableJuror>
           </div>
 
           {/* Strike for Cause button on top-left hover */}
@@ -391,23 +505,25 @@ export const SeatingBoxView: React.FC = () => {
               </button>
             </Tooltip>
           </div>
-        </div>
+        </TouchDroppableTarget>
       );
     }
 
     return (
-      <div
+      <TouchDroppableTarget
         key={slotKey}
+        dropId={dropKey}
         onClick={() => setTargetSeatModal({ seatNumber: seatNum, isAlternate: isAlt })}
-        onDragOver={(e) => {
+        onHtmlDragOver={(e) => {
           e.preventDefault();
           setDragOverSeat(slotKey);
         }}
-        onDragLeave={() => setDragOverSeat(null)}
-        onDrop={(e) => {
+        onHtmlDragLeave={() => setDragOverSeat(null)}
+        onHtmlDrop={(e) => {
           e.preventDefault();
           handleSeatDrop(seatNum, isAlt, e);
         }}
+        activeClassName="border-indigo-400 bg-indigo-950/40 ring-2 ring-indigo-400/50"
         className={`h-[105px] border-2 border-dashed rounded-xl p-3 flex flex-col items-center justify-center text-center cursor-pointer transition-all ${
           isOver
             ? 'border-indigo-400 bg-indigo-950/40 ring-2 ring-indigo-400/50'
@@ -421,12 +537,13 @@ export const SeatingBoxView: React.FC = () => {
         <span className="text-[10px] text-slate-500 group-hover:text-indigo-400/80">
           Click to Seat
         </span>
-      </div>
+      </TouchDroppableTarget>
     );
   };
 
   return (
-    <div className="flex-1 flex flex-col overflow-y-auto p-4 space-y-6 [overflow-anchor:none]">
+    <DndContext sensors={sensors} onDragEnd={handleDndKitDragEnd}>
+      <div className="no-print flex-1 flex flex-col overflow-y-auto p-4 space-y-6 [overflow-anchor:none]">
       {/* SECTION 1: PROSPECTIVE PANEL */}
       <div ref={panelRef} className="bg-slate-900/90 border border-slate-800 rounded-2xl p-4 shadow-xl">
         <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 mb-3 border-b border-slate-800/80 pb-3">
@@ -675,6 +792,18 @@ export const SeatingBoxView: React.FC = () => {
                   title="Enter custom number of columns (2-30)"
                 />
               </div>
+
+              {activeCase.galleryOrder && activeCase.galleryOrder.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => updateActiveCase({ galleryOrder: undefined })}
+                  className="flex items-center space-x-1 px-2.5 py-1.5 rounded-lg border border-amber-700/60 bg-amber-950/40 text-amber-300 hover:bg-amber-900/50 text-xs font-medium transition-colors"
+                  title="Reset custom dragged bench positions to sequential juror numbers"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  <span>Reset Order</span>
+                </button>
+              )}
             </div>
           </div>
         </div>
@@ -727,14 +856,16 @@ export const SeatingBoxView: React.FC = () => {
                                 const { juror, slotIndex } = slot;
                                 if (!juror) {
                                   return (
-                                    <div
+                                    <TouchDroppableTarget
                                       key={`empty-${slotIndex}`}
-                                      onDragOver={(e) => {
+                                      dropId={`gallery-empty:${slotIndex}`}
+                                      onHtmlDragOver={(e) => {
                                         e.preventDefault();
                                         setDragOverEmptyIndex(slotIndex);
                                       }}
-                                      onDragLeave={() => setDragOverEmptyIndex(null)}
-                                      onDrop={(e) => handleGalleryEmptyDrop(e, slotIndex)}
+                                      onHtmlDragLeave={() => setDragOverEmptyIndex(null)}
+                                      onHtmlDrop={(e) => handleGalleryEmptyDrop(e, slotIndex)}
+                                      activeClassName="border-indigo-500/80 bg-indigo-950/40 text-indigo-300"
                                       className={`h-[105px] border border-dashed rounded-xl transition-all flex flex-col items-center justify-center p-2 text-center select-none ${
                                         dragOverEmptyIndex === slotIndex
                                           ? 'border-indigo-500/80 bg-indigo-950/40 text-indigo-300'
@@ -745,36 +876,38 @@ export const SeatingBoxView: React.FC = () => {
                                       <span className="text-[10px] font-medium leading-tight">
                                         Drag & drop juror here
                                       </span>
-                                    </div>
+                                    </TouchDroppableTarget>
                                   );
                                 }
 
                                 const isDimmed = !matchesFilter(juror);
                                 const isOver = dragOverGalleryId === juror.id;
-                                const isSwapped = swappedJurorIds.includes(juror.id);
-                                const isStruck = juror.status.startsWith('struck_') || juror.status === 'cause_granted';
 
                                 return (
-                                  <div
+                                  <TouchDroppableTarget
                                     key={juror.id}
-                                    data-tour="gallery-juror-card"
-                                    onDragOver={(e) => {
+                                    dropId={`gallery-juror:${juror.id}`}
+                                    dataTour="gallery-juror-card"
+                                    onHtmlDragOver={(e) => {
                                       e.preventDefault();
                                       setDragOverGalleryId(juror.id);
                                     }}
-                                    onDragLeave={() => setDragOverGalleryId(null)}
-                                    onDrop={(e) => handleGalleryDrop(e, juror)}
+                                    onHtmlDragLeave={() => setDragOverGalleryId(null)}
+                                    onHtmlDrop={(e) => handleGalleryDrop(e, juror)}
+                                    activeClassName="ring-2 ring-indigo-400 scale-[1.03] z-10"
                                     className={`relative group rounded-xl transition-all duration-200 ${
                                       isOver ? 'ring-2 ring-indigo-400 scale-[1.03] z-10' : ''
                                     }`}
                                   >
-                                    <JurorCard
-                                      juror={juror}
-                                      isDimmed={isDimmed}
-                                      isDraggable={true}
-                                      onDragStart={(e) => handleDragStart(e, juror.id)}
-                                    />
-                                  </div>
+                                    <TouchDraggableJuror jurorId={juror.id} disabled={Boolean(activeQuestionId)}>
+                                      <JurorCard
+                                        juror={juror}
+                                        isDimmed={isDimmed}
+                                        isDraggable={true}
+                                        onDragStart={(e) => handleDragStart(e, juror.id)}
+                                      />
+                                    </TouchDraggableJuror>
+                                  </TouchDroppableTarget>
                                 );
                               })}
                             </div>
@@ -862,8 +995,7 @@ export const SeatingBoxView: React.FC = () => {
             <div className="flex-1 overflow-y-auto space-y-2 pr-1 min-h-[200px]">
               {(() => {
                 const eligiblePoolJurors = jurors.filter(j => {
-                  const isStruck = j.status.startsWith('struck_') || j.status === 'cause_granted';
-                  if (isStruck || j.seatNumber) return false;
+                  if (isJurorEliminated(j.status) || j.seatNumber !== undefined) return false;
                   if (!targetSeatSearch.trim()) return true;
                   const q = targetSeatSearch.toLowerCase();
                   return (
@@ -927,6 +1059,7 @@ export const SeatingBoxView: React.FC = () => {
           </div>
         </div>
       )}
-    </div>
+      </div>
+    </DndContext>
   );
 };

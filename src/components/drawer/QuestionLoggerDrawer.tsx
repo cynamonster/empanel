@@ -82,16 +82,22 @@ export const QuestionLoggerDrawer: React.FC = () => {
   };
 
   return (
-    <div data-question-logger="true" className="bg-amber-950/70 border-b border-amber-500/40 text-amber-100 px-4 py-2.5 shadow-lg flex flex-col md:flex-row items-stretch md:items-center justify-between gap-3 relative z-20 backdrop-blur-md">
-      {/* Center: Instruction badge */}
-      <div className="hidden lg:flex items-center space-x-2 px-3 py-1 bg-amber-900/40 border border-amber-700/50 rounded-lg text-xs text-amber-200">
-        <span>Tap jurors to toggle raised hands</span>
+    <div data-question-logger="true" className="no-print bg-amber-950/70 border-b border-amber-500/40 text-amber-100 px-3 sm:px-4 py-2 shadow-lg flex flex-col md:flex-row items-stretch md:items-center justify-between gap-2.5 relative z-20 backdrop-blur-md">
+      {/* Left: Instruction & Raised-Hand Tally */}
+      <div className="flex items-center justify-between md:justify-start gap-2">
+        <div className="flex items-center space-x-2 px-2.5 py-1 bg-amber-900/50 border border-amber-600/50 rounded-lg text-xs font-semibold text-amber-200">
+          <Hand className="w-3.5 h-3.5 text-amber-300" />
+          <span>{yesCount} Raised</span>
+        </div>
+        <span className="hidden lg:inline text-xs text-amber-200/80">
+          Tap juror cards to toggle raised hands • Tap hand badge to add note
+        </span>
       </div>
 
       {/* Right: Question Switcher & Controls */}
-      <div className="flex items-center space-x-2">
+      <div className="flex items-center space-x-1.5 sm:space-x-2 min-w-0">
         {questions.length > 0 && (
-          <div className="relative flex items-center">
+          <div className="relative flex-1 md:flex-initial flex items-center min-w-0">
             <select
               value={activeQuestionId}
               onChange={e => {
@@ -101,7 +107,7 @@ export const QuestionLoggerDrawer: React.FC = () => {
                   setActiveQuestionId(e.target.value);
                 }
               }}
-              className="appearance-none bg-slate-900 border border-amber-700/60 rounded-lg pl-3 pr-8 py-1.5 text-xs text-amber-100 outline-none max-w-[45rem] truncate cursor-pointer hover:border-amber-500/80 transition-colors"
+              className="w-full appearance-none bg-slate-900 border border-amber-700/60 rounded-lg pl-3 pr-8 py-1.5 text-xs text-amber-100 outline-none md:max-w-[36rem] truncate cursor-pointer hover:border-amber-500/80 transition-colors"
             >
               {questions.map((q, idx) => (
                 <option key={q.id} value={q.id}>
@@ -117,19 +123,21 @@ export const QuestionLoggerDrawer: React.FC = () => {
         {currentQuestion && (
           <>
             <button
+              type="button"
               onClick={() => {
                 setEditingQuestion(currentQuestion);
                 setEditText(currentQuestion.text);
               }}
-              className="p-1.5 bg-slate-900/80 hover:bg-slate-800 border border-amber-700/50 rounded-lg text-amber-300 hover:text-white transition-colors"
+              className="p-1.5 bg-slate-900/80 hover:bg-slate-800 border border-amber-700/50 rounded-lg text-amber-300 hover:text-white transition-colors flex-shrink-0"
               title="Edit Question Text"
             >
               <Edit3 className="w-4 h-4" />
             </button>
 
             <button
+              type="button"
               onClick={() => handleDelete(currentQuestion.id)}
-              className="p-1.5 bg-slate-900/80 hover:bg-rose-950/80 border border-amber-700/50 hover:border-rose-700 rounded-lg text-amber-300 hover:text-rose-400 transition-colors"
+              className="p-1.5 bg-slate-900/80 hover:bg-rose-950/80 border border-amber-700/50 hover:border-rose-700 rounded-lg text-amber-300 hover:text-rose-400 transition-colors flex-shrink-0"
               title="Delete Question"
             >
               <Trash2 className="w-4 h-4" />
@@ -138,22 +146,24 @@ export const QuestionLoggerDrawer: React.FC = () => {
         )}
 
         <button
+          type="button"
           onClick={() => setShowAddForm(true)}
-          className="flex items-center space-x-1 px-2.5 py-1.5 bg-amber-600 hover:bg-amber-500 text-slate-950 font-bold rounded-lg text-xs transition-colors"
+          className="flex items-center space-x-1 px-2.5 py-1.5 bg-amber-600 hover:bg-amber-500 text-slate-950 font-bold rounded-lg text-xs transition-colors flex-shrink-0"
           title="Add New Question (Press 'n')"
         >
           <Plus className="w-3.5 h-3.5" />
-          <span>New Question</span>
-          <span className="hidden sm:inline opacity-75 font-mono text-[10px] ml-0.5 font-normal bg-amber-700/60 px-1 rounded text-white">N</span>
+          <span className="hidden sm:inline">New Question</span>
+          <span className="hidden lg:inline opacity-75 font-mono text-[10px] ml-0.5 font-normal bg-amber-700/60 px-1 rounded text-white">N</span>
         </button>
 
-        {/* <button
+        <button
+          type="button"
           onClick={() => setActiveQuestionId(null)}
-          className="p-1.5 bg-slate-900/80 hover:bg-slate-800 border border-amber-700/50 rounded-lg text-amber-300 hover:text-white transition-colors"
+          className="p-1.5 bg-slate-900/80 hover:bg-slate-800 border border-amber-700/50 rounded-lg text-amber-300 hover:text-white transition-colors flex-shrink-0"
           title="Exit Question Logger Mode (Esc)"
         >
           <X className="w-4 h-4" />
-        </button> */}
+        </button>
       </div>
 
       {/* Edit Question Modal */}

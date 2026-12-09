@@ -1,221 +1,162 @@
-// Unit tests for Empanel cryptographic utilities and 3-attempt room burning logic
-import assert from 'node:assert';
+// Empirical integration & unit tests importing actual production modules from src/ via esbuild
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { webcrypto } from 'node:crypto';
+import esbuild from 'esbuild';
 
-const crypto = webcrypto;
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(__dirname, '..');
 
-
-const PIN_CHARSET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'; // Letters only
-const PBKDF2_SALT = new TextEncoder().encode('empanel-e2ee-pbkdf2-salt-v1');
-const ROOM_SALT = 'empanel-room-salt-v1';
-
-function normalizePin(pin) {
-  return pin.replace(/[\s-]/g, '').toUpperCase();
+// Provide browser globals for production modules executed under Node
+globalThis.window = globalThis;
+if (!globalThis.crypto) {
+  globalThis.crypto = webcrypto;
+}
+if (!globalThis.btoa) {
+  globalThis.btoa = (str) => Buffer.from(str, 'binary').toString('base64');
+}
+if (!globalThis.atob) {
+  globalThis.atob = (b64) => Buffer.from(b64, 'base64').toString('binary');
 }
 
-function formatPin(pin) {
-  const clean = normalizePin(pin);
-  if (clean.length <= 3) return clean;
-  return `${clean.slice(0, 3)}-${clean.slice(3, 6)}`;
+async function importTsModule(relPath) {
+  const absPath = path.join(repoRoot, relPath);
+  const result = await esbuild.build({
+    entryPoints: [absPath],
+    bundle: true,
+    write: false,
+    format: 'esm',
+    platform: 'browser',
+    target: 'es2020',
+  });
+  const code = result.outputFiles[0].text;
+  const dataUrl = `data:text/javascript;base64,${Buffer.from(code).toString('base64')}`;
+  return import(dataUrl);
 }
 
-function isValidPin(pin) {
-  const clean = normalizePin(pin);
-  if (clean.length !== 6) return false;
-  for (const ch of clean) {
-    if (!PIN_CHARSET.includes(ch)) return false;
-  }
-  return true;
-}
+test('Production src/sync/crypto.ts: PIN generation, room derivation, E2EE round-trip & auth proof', async () => {
+  const cryptoMod = await importTsModule('src/sync/crypto.ts');
 
-function generatePin() {
-  const values = new Uint8Array(6);
-  crypto.getRandomValues(values);
-  let pin = '';
-  for (let i = 0; i < 6; i++) {
-    pin += PIN_CHARSET[values[i] % PIN_CHARSET.length];
-  }
-  return pin;
-}
+  const pin = cryptoMod.generatePin();
+  assert.equal(cryptoMod.isValidPin(pin), true, 'Generated PIN must be valid');
+  const clean = cryptoMod.normalizePin(pin);
+  assert.ok(clean.length >= 6, 'Normalized PIN should have >= 6 characters');
 
-async function deriveRoomId(pin) {
-  const clean = normalizePin(pin);
-  const data = new TextEncoder().encode(`${ROOM_SALT}:${clean}`);
-  const hashBuffer = await crypto.subtle.digest('SHA-256', data);
-  const hashArray = Array.from(new Uint8Array(hashBuffer));
-  return hashArray.slice(0, 16).map(b => b.toString(16).padStart(2, '0')).join('');
-}
+  const roomA = await cryptoMod.deriveRoomId(pin);
+  const roomB = await cryptoMod.deriveRoomId(cryptoMod.formatPin(pin).toLowerCase());
+  assert.equal(roomA, roomB, 'deriveRoomId must be case- and dash-insensitive');
 
-async function deriveKeyFromPin(pin) {
-  const clean = normalizePin(pin);
-  const pinBytes = new TextEncoder().encode(clean);
+  const hostKey = await cryptoMod.deriveKeyFromPin(pin);
+  const peerKey = await cryptoMod.deriveKeyFromPin(cryptoMod.formatPin(pin).toLowerCase());
 
-  const keyMaterial = await crypto.subtle.importKey(
-    'raw',
-    pinBytes,
-    { name: 'PBKDF2' },
-    false,
-    ['deriveKey']
-  );
-
-  return crypto.subtle.deriveKey(
-    {
-      name: 'PBKDF2',
-      salt: PBKDF2_SALT,
-      iterations: 100000,
-      hash: 'SHA-256',
-    },
-    keyMaterial,
-    { name: 'AES-GCM', length: 256 },
-    false,
-    ['encrypt', 'decrypt']
-  );
-}
-
-function arrayBufferToBase64(buffer) {
-  return Buffer.from(buffer).toString('base64');
-}
-
-function base64ToArrayBuffer(base64) {
-  const buf = Buffer.from(base64, 'base64');
-  return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
-}
-
-async function encryptPayload(key, data) {
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const encodedData = new TextEncoder().encode(JSON.stringify(data));
-
-  const encryptedBuffer = await crypto.subtle.encrypt(
-    { name: 'AES-GCM', iv },
-    key,
-    encodedData
-  );
-
-  return {
-    iv: arrayBufferToBase64(iv.buffer),
-    ciphertext: arrayBufferToBase64(encryptedBuffer),
-  };
-}
-
-async function decryptPayload(key, envelope) {
-  const iv = new Uint8Array(base64ToArrayBuffer(envelope.iv));
-  const ciphertext = base64ToArrayBuffer(envelope.ciphertext);
-
-  const decryptedBuffer = await crypto.subtle.decrypt(
-    { name: 'AES-GCM', iv },
-    key,
-    ciphertext
-  );
-
-  const decoded = new TextDecoder().decode(decryptedBuffer);
-  return JSON.parse(decoded);
-}
-
-function createAuthChallenge() {
-  const bytes = new Uint8Array(32);
-  crypto.getRandomValues(bytes);
-  return Array.from(bytes).map(b => b.toString(16).padStart(2, '0')).join('');
-}
-
-async function computeAuthProof(key, challenge) {
-  const envelope = await encryptPayload(key, { challenge, timestamp: Date.now() });
-  return JSON.stringify(envelope);
-}
-
-async function verifyAuthProof(key, challenge, proofString) {
-  try {
-    const envelope = JSON.parse(proofString);
-    const data = await decryptPayload(key, envelope);
-    return data.challenge === challenge && Math.abs(Date.now() - data.timestamp) < 60000;
-  } catch (err) {
-    return false;
-  }
-}
-
-// ---------------------- TEST SUITE ----------------------
-async function runTests() {
-  console.log('🧪 Starting Empanel E2EE Crypto & Sync Test Suite...');
-
-  // Test 1: PIN Generation & Formatting
-  const pin1 = generatePin();
-  assert.strictEqual(pin1.length, 6, 'PIN should be 6 characters');
-  assert.strictEqual(isValidPin(pin1), true, 'Generated PIN should be valid');
-  assert.strictEqual(/^[A-Z]{6}$/.test(pin1), true, 'Generated PIN should be letters only');
-  assert.strictEqual(formatPin('ABCDEF'), 'ABC-DEF', 'formatPin should insert dash');
-  assert.strictEqual(normalizePin('a-b c def'), 'ABCDEF', 'normalizePin should sanitize');
-  assert.strictEqual(isValidPin('ABC123'), false, 'PIN with numbers must be invalid');
-  console.log('✅ Test 1 Passed: Letter-Only PIN Generation & Sanitization');
-
-  // Test 2: Deterministic Room ID derivation
-  const room1 = await deriveRoomId('KTMQPB');
-  const room2 = await deriveRoomId('ktm-qpb');
-  assert.strictEqual(room1, room2, 'deriveRoomId should be case & dash insensitive');
-  assert.strictEqual(room1.length, 32, 'RoomId should be 16 bytes hex (32 chars)');
-  console.log('✅ Test 2 Passed: Deterministic Room ID Derivation');
-
-  // Test 3: Key Derivation & Round-trip Encryption
-  const hostPin = 'KTMQPB';
-  const hostKey = await deriveKeyFromPin(hostPin);
-  const viewerKey = await deriveKeyFromPin('ktm-qpb'); // Same PIN, formatted differently
-
-  const sampleJurorData = {
-    id: 'juror-1',
+  const payload = {
+    id: 'juror-14',
     jurorNumber: '14',
     fullName: 'Robert Sterling',
     notes: 'Expressed strong bias against insurance carriers',
     rating: -2,
-    responses: { 'q-1': { answeredYes: true, note: 'Had knee surgery in 2021' } }
+    responses: { 'q-1': { answeredYes: true, note: 'Had knee surgery in 2021' } },
   };
 
-  const encrypted = await encryptPayload(hostKey, sampleJurorData);
-  assert.notStrictEqual(encrypted.ciphertext, JSON.stringify(sampleJurorData), 'Ciphertext must be encrypted');
-  
-  const decrypted = await decryptPayload(viewerKey, encrypted);
-  assert.deepStrictEqual(decrypted, sampleJurorData, 'Decrypted data must match original payload exactly');
-  console.log('✅ Test 3 Passed: AES-256-GCM Key Derivation & E2EE Round-Trip');
+  const encrypted = await cryptoMod.encryptPayload(hostKey, payload);
+  assert.notEqual(encrypted.ciphertext, JSON.stringify(payload));
+  const decrypted = await cryptoMod.decryptPayload(peerKey, encrypted);
+  assert.deepEqual(decrypted, payload);
 
-  // Test 4: Imposter Key / Incorrect PIN Fails Decryption
-  const imposterKey = await deriveKeyFromPin('XYZABC');
-  let threw = false;
-  try {
-    await decryptPayload(imposterKey, encrypted);
-  } catch (err) {
-    threw = true;
+  // Wrong key must throw on AES-GCM authentication tag verification
+  let otherPin = cryptoMod.generatePin();
+  while (cryptoMod.normalizePin(otherPin) === clean) {
+    otherPin = cryptoMod.generatePin();
   }
-  assert.strictEqual(threw, true, 'Imposter key must fail AES-GCM decryption');
-  console.log('✅ Test 4 Passed: Imposter / Incorrect Key Fails Decryption');
+  const imposterKey = await cryptoMod.deriveKeyFromPin(otherPin);
+  await assert.rejects(() => cryptoMod.decryptPayload(imposterKey, encrypted));
 
-  // Test 5: Handshake Challenge-Proof Protocol
-  const challenge = createAuthChallenge();
-  const validProof = await computeAuthProof(viewerKey, challenge);
-  const isAuthorized = await verifyAuthProof(hostKey, challenge, validProof);
-  assert.strictEqual(isAuthorized, true, 'Genuine viewer proof must verify successfully');
+  // Challenge-proof handshake verification
+  const challenge = cryptoMod.createAuthChallenge();
+  const validProof = await cryptoMod.computeAuthProof(peerKey, challenge);
+  assert.equal(await cryptoMod.verifyAuthProof(hostKey, challenge, validProof), true);
 
-  const imposterProof = await computeAuthProof(imposterKey, challenge);
-  const isImposterAuthorized = await verifyAuthProof(hostKey, challenge, imposterProof);
-  assert.strictEqual(isImposterAuthorized, false, 'Imposter proof must fail verification');
-  console.log('✅ Test 5 Passed: Auth Challenge-Proof Handshake Protocol');
+  const badProof = await cryptoMod.computeAuthProof(imposterKey, challenge);
+  assert.equal(await cryptoMod.verifyAuthProof(hostKey, challenge, badProof), false);
+});
 
-  // Test 6: Non-Destructive Auth & Infinite Retry (No Room Burning)
-  const genuineProof = await computeAuthProof(viewerKey, 'empanel-join');
-  const badProof = await computeAuthProof(imposterKey, 'empanel-join');
+test('Production src/types/index.ts: isJurorEliminated covers struck, cause_granted, AND hardship dismissed', async () => {
+  const typesMod = await importTsModule('src/types/index.ts');
 
-  // Bad attempt: fails verification, but host remains hosting
-  assert.strictEqual(await verifyAuthProof(hostKey, 'empanel-join', badProof), false, 'Imposter proof must fail');
-  
-  // Multiple bad attempts: host stays active, no room burning!
-  assert.strictEqual(await verifyAuthProof(hostKey, 'empanel-join', badProof), false);
-  assert.strictEqual(await verifyAuthProof(hostKey, 'empanel-join', badProof), false);
-  assert.strictEqual(await verifyAuthProof(hostKey, 'empanel-join', badProof), false);
+  assert.equal(typesMod.isJurorEliminated('active'), false);
+  assert.equal(typesMod.isJurorEliminated('seated'), false);
+  assert.equal(typesMod.isJurorEliminated('alternate'), false);
+  assert.equal(typesMod.isJurorEliminated('cause_denied'), false);
 
-  // Subsequent correct attempt succeeds seamlessly
-  assert.strictEqual(await verifyAuthProof(hostKey, 'empanel-join', genuineProof), true, 'Genuine viewer can join after failed attempts');
-  console.log('✅ Test 6 Passed: Non-Destructive Auth & Infinite Retry (Room Burn Removed)');
+  assert.equal(typesMod.isJurorEliminated('struck_plaintiff'), true);
+  assert.equal(typesMod.isJurorEliminated('struck_defense'), true);
+  assert.equal(typesMod.isJurorEliminated('cause_granted'), true);
+  assert.equal(typesMod.isJurorEliminated('dismissed'), true, 'Hardship-dismissed jurors must be treated as eliminated');
+});
 
-  console.log('\n🎉 ALL CRYPTO & SYNC TESTS PASSED SUCCESSFULLY!\n');
-}
+test('Production src/sync/syncSession.ts: deduplicates identical __mid mutations across dual transports', async () => {
+  const { SyncSession } = await importTsModule('src/sync/syncSession.ts');
 
-runTests().catch(err => {
-  console.error('❌ Test failed:', err);
-  process.exit(1);
+  const received = [];
+  const whispers = [];
+  const session = new SyncSession({
+    onMutationReceived: (m) => received.push(m),
+    onWhisperReceived: (w) => whispers.push(w),
+  });
+
+  const duplicateStrike = {
+    type: 'RECORD_STRIKE',
+    strike: { id: 's-1', jurorId: 'j-1', side: 'defense', round: 1 },
+    __mid: 'peerA-1700000000-1',
+    __sender: 'peerA',
+  };
+
+  // Deliver twice (simulating simultaneous WebSocket Relay + WebRTC DataChannel arrival)
+  session['processIncomingMutation'](duplicateStrike);
+  session['processIncomingMutation'](duplicateStrike);
+  assert.equal(received.length, 1, 'Duplicate __mid strike mutation must only be processed once');
+
+  // Self-echoed packet from same peerId must be ignored
+  const selfId = session.getPeerId();
+  session['processIncomingMutation']({
+    type: 'SET_ACTIVE_QUESTION',
+    questionId: 'q-1',
+    __mid: `${selfId}-1700000000-2`,
+    __sender: selfId,
+  });
+  assert.equal(received.length, 1, 'Self-originated mutation must be ignored');
+
+  // Incoming whisper deduplication
+  const whisperPacket = {
+    type: 'WHISPER',
+    message: { id: 'w-1', sender: 'host', text: 'Ask #4 about bias', timestamp: Date.now() },
+    __mid: 'peerA-1700000000-3',
+    __sender: 'peerA',
+  };
+  session['processIncomingMutation'](whisperPacket);
+  session['processIncomingMutation'](whisperPacket);
+  assert.equal(whispers.length, 1, 'Duplicate whisper delivery must only fire once');
+});
+
+test('Production dist/sw.js: build precaches all hashed JS and CSS bundles for offline courtroom reload', () => {
+  const distAssetsDir = path.join(repoRoot, 'dist', 'assets');
+  const distSwPath = path.join(repoRoot, 'dist', 'sw.js');
+  assert.equal(fs.existsSync(distSwPath), true, 'dist/sw.js must exist after build');
+
+  const swContent = fs.readFileSync(distSwPath, 'utf8');
+  assert.doesNotMatch(swContent, /empanel-pwa-v1/, 'CACHE_NAME must use build-specific content hash');
+
+  const builtFiles = fs.readdirSync(distAssetsDir);
+  assert.ok(builtFiles.some((f) => f.endsWith('.js')), 'Must have hashed JS chunks in dist/assets');
+  assert.ok(builtFiles.some((f) => f.endsWith('.css')), 'Must have hashed CSS chunk in dist/assets');
+
+  for (const assetFile of builtFiles) {
+    assert.ok(
+      swContent.includes(`/assets/${assetFile}`),
+      `dist/sw.js PRECACHE_ASSETS must include /assets/${assetFile}`
+    );
+  }
 });

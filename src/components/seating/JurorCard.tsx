@@ -1,8 +1,8 @@
 import React, { useState, useRef, useEffect } from 'react';
-import type { Juror } from '../../types';
+import { isJurorEliminated, type Juror } from '../../types';
 import { calculateAgeFromBirthYear } from '../../utils/csvParser';
 import { useCase } from '../../context/CaseContext';
-import { Hand, User, ShieldAlert, Award, AlertCircle, MessageSquareText } from 'lucide-react';
+import { Hand, ShieldAlert, MessageSquareText, UserMinus } from 'lucide-react';
 
 interface JurorCardProps {
   juror: Juror;
@@ -57,6 +57,7 @@ export const JurorCard: React.FC<JurorCardProps> = ({
 }) => {
   const isSeated = propIsSeated !== undefined ? propIsSeated : (juror.seatNumber !== undefined);
   const {
+    activeCase,
     selectedJurorId,
     setSelectedJurorId,
     activeQuestionId,
@@ -224,7 +225,7 @@ export const JurorCard: React.FC<JurorCardProps> = ({
       case 'struck_plaintiff':
         return (
           <span className="px-1.5 py-0.2 rounded text-[10px] font-semibold bg-rose-900/60 text-rose-300 border border-rose-700">
-            STRUCK (Pros)
+            {activeCase?.caseType === 'civil' ? 'STRUCK (Plf)' : 'STRUCK (Pros)'}
           </span>
         );
       case 'struck_defense':
@@ -246,12 +247,13 @@ export const JurorCard: React.FC<JurorCardProps> = ({
             CAUSE DENIED
           </span>
         );
-      // case 'alternate':
-      //   return (
-      //     <span className="px-1.5 py-0.2 rounded text-[10px] font-semibold bg-purple-900/60 text-purple-300 border border-purple-700">
-      //       ALT
-      //     </span>
-      //   );
+      case 'dismissed':
+        return (
+          <span className="px-1.5 py-0.2 rounded text-[10px] font-semibold bg-slate-800 text-slate-300 border border-slate-600 flex items-center space-x-1">
+            <UserMinus className="w-2.5 h-2.5" />
+            <span>EXCUSED</span>
+          </span>
+        );
       default:
         if (juror.strikeIntent === 'strike_peremptory') {
           return (
@@ -277,7 +279,7 @@ export const JurorCard: React.FC<JurorCardProps> = ({
     }
   };
 
-  const isStruck = juror.status.startsWith('struck_') || juror.status === 'cause_granted';
+  const isStruck = isJurorEliminated(juror.status);
 
   const handleClick = (e: React.MouseEvent) => {
     e.stopPropagation();
