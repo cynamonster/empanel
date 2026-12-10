@@ -63,7 +63,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
     },
     {
       q: 'How does Lead Counsel at the podium sync with Second Chair at counsel table?',
-      a: 'Second Chair hosts an ephemeral session with a 12-character split-key code (XXXX-YYYY-ZZZZ) or fragment-only #join QR code. Only the 4-character prefix routes the WebSocket room; the 8-character secret suffix never leaves your devices and derives a 256-bit WebCrypto AES-GCM key via 210,000-round PBKDF2.'
+      a: 'Second Chair hosts an ephemeral session with a 4-character room code or fragment-only #join QR code. Both devices perform an Ephemeral ECDH P-256 key exchange to derive a pairwise non-extractable 256-bit AES-GCM session key and a 4-digit verification code (SAS) that the Host approves—so encryption keys never touch the relay.'
     },
     {
       q: 'Is confidential juror and strategy data stored on your cloud servers?',
@@ -373,7 +373,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                   <Lock className="w-4 h-4" />
                 </div>
                 <div>
-                  <span className="font-semibold text-white">Split-Key Ephemeral Pairing:</span> Zero accounts required. Pair via fragment `#join` QR scan or 12-character code where the 8-character encryption secret never touches the relay.
+                  <span className="font-semibold text-white">Ephemeral ECDH Pairing:</span> Zero accounts required. Pair via 4-character room code or `#join` QR scan with Ephemeral ECDH P-256 key exchange and 4-digit SAS host approval.
                 </div>
               </div>
             </div>
