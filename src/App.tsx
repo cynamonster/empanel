@@ -16,17 +16,20 @@ import { LandingPage } from './components/landing/LandingPage';
 import { OnboardingWizard } from './components/onboarding/OnboardingWizard';
 import { CourtroomPrintSheet } from './components/print/CourtroomPrintSheet';
 import { normalizePin, isValidPin } from './sync/crypto';
-import { MessageSquare } from 'lucide-react';
+import { MessageSquare, Lock } from 'lucide-react';
 
-function extractJoinPinFromLocation(): string | null {
+function extractJoinFromLocation(): { pin: string; qr?: string } | null {
   if (typeof window === 'undefined') return null;
   if (window.location.hash && window.location.hash.length > 1) {
     const hashParams = new URLSearchParams(window.location.hash.slice(1));
     const hPin = hashParams.get('join') || hashParams.get('pin');
-    if (hPin) return hPin;
+    const hQr = hashParams.get('qr') || undefined;
+    if (hPin) return { pin: hPin, qr: hQr };
   }
   const searchParams = new URLSearchParams(window.location.search);
-  return searchParams.get('join') || searchParams.get('pin');
+  const sPin = searchParams.get('join') || searchParams.get('pin');
+  const sQr = searchParams.get('qr') || undefined;
+  return sPin ? { pin: sPin, qr: sQr } : null;
 }
 
 interface CourtroomWorkspaceProps {
@@ -34,7 +37,19 @@ interface CourtroomWorkspaceProps {
 }
 
 const CourtroomWorkspace: React.FC<CourtroomWorkspaceProps> = ({ onReturnToLanding }) => {
-  const { viewMode, syncRole, syncStatus, connectedPeers, joinSyncSession, loadDemoCase, activeWhisper, dismissWhisper } = useCase();
+  const {
+    viewMode,
+    syncRole,
+    syncStatus,
+    connectedPeers,
+    pendingJoinRequests,
+    approveJoinRequest,
+    rejectJoinRequest,
+    joinSyncSession,
+    loadDemoCase,
+    activeWhisper,
+    dismissWhisper,
+  } = useCase();
 
   const [isIntakeOpen, setIsIntakeOpen] = useState(false);
   const [isStrikeConsoleOpen, setIsStrikeConsoleOpen] = useState(false);
@@ -57,15 +72,15 @@ const CourtroomWorkspace: React.FC<CourtroomWorkspaceProps> = ({ onReturnToLandi
     return false;
   });
 
-  // Auto-connect if URL fragment (#join=CODE) or query contains a valid pairing code
+  // Auto-connect if URL fragment (#join=CODE&qr=SECRET) or query contains a valid room code
   useEffect(() => {
     try {
-      const joinPin = extractJoinPinFromLocation();
-      if (joinPin && syncRole !== 'host') {
-        const clean = normalizePin(joinPin);
+      const joinData = extractJoinFromLocation();
+      if (joinData && syncRole !== 'host') {
+        const clean = normalizePin(joinData.pin);
         if (isValidPin(clean)) {
           window.history.replaceState({}, '', window.location.pathname);
-          joinSyncSession(clean, 'second_chair').catch(err => {
+          joinSyncSession(clean, 'second_chair', undefined, joinData.qr).catch(err => {
             console.error('Auto-join from URL failed', err);
           });
         }
@@ -158,6 +173,55 @@ const CourtroomWorkspace: React.FC<CourtroomWorkspaceProps> = ({ onReturnToLandi
       {/* Printable Courtroom Seating Chart, Strike Sheet & Batson Summary */}
       <CourtroomPrintSheet />
 
+      {/* Host Pending Join Approval Banner (Visible across Table & Podium views) */}
+      {syncRole === 'host' && pendingJoinRequests.length > 0 && (
+        <div className="no-print fixed bottom-4 right-4 z-50 max-w-sm w-[calc(100%-2rem)] bg-slate-900/95 border-2 border-amber-500/60 rounded-2xl p-3.5 shadow-2xl backdrop-blur-md space-y-2 animate-in fade-in slide-in-from-bottom-4 duration-150">
+          <div className="flex items-center gap-2 text-xs font-bold text-amber-300">
+            <Lock className="w-4 h-4 text-amber-400 shrink-0" />
+            <span>Co-Counsel Device Requesting Access</span>
+          </div>
+          {pendingJoinRequests.map(req => {
+            const roleLabel =
+              req.role === 'second_chair'
+                ? 'Second Chair'
+                : req.role === 'podium'
+                ? 'First Chair (Podium)'
+                : 'Viewer';
+            return (
+              <div key={req.peerId} className="bg-slate-950/90 border border-slate-800 rounded-xl p-2.5 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-slate-100 truncate">
+                      {req.displayName || roleLabel}
+                    </div>
+                    <div className="text-[11px] text-slate-400">{roleLabel}</div>
+                  </div>
+                  <div className="px-2.5 py-1 rounded-lg bg-amber-500/15 border border-amber-500/40 font-mono text-sm font-black tracking-widest text-amber-300">
+                    {req.sasCode}
+                  </div>
+                </div>
+                <div className="flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => rejectJoinRequest(req.peerId)}
+                    className="px-2.5 py-1 bg-slate-800 hover:bg-rose-950/70 text-slate-300 hover:text-rose-300 border border-slate-700 rounded-lg text-xs font-medium"
+                  >
+                    Reject
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => approveJoinRequest(req.peerId)}
+                    className="px-3 py-1 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-xs font-bold shadow"
+                  >
+                    Approve ({req.sasCode})
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
       {/* Shared Session Modals (kept mounted across Table <-> Podium transitions) */}
       <PairSessionModal
         isOpen={isPairOpen}
@@ -176,7 +240,7 @@ const MainApp: React.FC = () => {
   const [activeView, setActiveView] = useState<'landing' | 'courtroom'>(() => {
     try {
       if (typeof window !== 'undefined') {
-        if (extractJoinPinFromLocation()) return 'courtroom';
+        if (extractJoinFromLocation()) return 'courtroom';
         const params = new URLSearchParams(window.location.search);
         // Explicit demo or view override
         if (params.get('demo') || params.get('view') === 'courtroom' || params.get('view') === 'app') return 'courtroom';

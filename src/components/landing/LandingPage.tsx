@@ -49,7 +49,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
     e.preventDefault();
     const clean = normalizePin(pairPin);
     if (!isValidPin(clean)) {
-      setPinError('Enter a valid 12-character code (XXXX-YYYY-ZZZZ, excluding I, O, 0, 1)');
+      setPinError('Enter a valid 4-character room code (e.g. K7M9, excluding I, O, 0, 1)');
       return;
     }
     setPinError('');
@@ -178,20 +178,20 @@ export const LandingPage: React.FC<LandingPageProps> = ({
             <form onSubmit={handlePairSubmit} className="flex flex-col sm:flex-row items-center gap-2">
               <div className="flex-1 w-full text-left">
                 <label htmlFor="landing-pin" className="block text-[11px] font-semibold text-slate-400 mb-1 ml-1 uppercase tracking-wider">
-                  Quick Join Active Trial Session (12-Char Split-Key Code)
+                  Quick Join Active Trial Session (4-Char Room Code)
                 </label>
                 <div className="relative">
                   <input
                     id="landing-pin"
                     type="text"
-                    maxLength={14}
+                    maxLength={4}
                     value={pairPin}
                     onChange={(e) => {
                       const raw = e.target.value.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, PIN_LENGTH);
                       setPairPin(formatPin(raw));
                     }}
-                    placeholder="XXXX-YYYY-ZZZZ"
-                    className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white font-mono text-center tracking-wider uppercase placeholder:tracking-normal placeholder:text-slate-500 text-sm focus:outline-none focus:border-indigo-500"
+                    placeholder="K7M9"
+                    className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white font-mono text-center tracking-[0.28em] uppercase placeholder:tracking-normal placeholder:text-slate-500 text-sm focus:outline-none focus:border-indigo-500"
                   />
                 </div>
               </div>

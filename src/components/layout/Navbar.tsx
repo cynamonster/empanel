@@ -279,9 +279,9 @@ export const Navbar: React.FC<NavbarProps> = ({
           title="Toggle Group Question Mode"
         >
           <Hand className="w-3.5 h-3.5" />
-          {/* <span className="hidden sm:inline">
+          <span className="hidden sm:inline">
             Question
-          </span> */}
+          </span>
         </button>
 
         {/* E2EE Sync Status / Pair Button */}
@@ -361,7 +361,7 @@ export const Navbar: React.FC<NavbarProps> = ({
             title="E2EE Linking / Sync"
           >
             <Radio className="w-3.5 h-3.5" />
-            {/* <span>Pair</span> */}
+            <span>Pair</span>
           </button>
         )}
 
@@ -377,7 +377,7 @@ export const Navbar: React.FC<NavbarProps> = ({
           title="Import Juror Roster"
         >
           <UserPlus className={`w-3.5 h-3.5 ${jurors.length === 0 ? 'text-white' : 'text-emerald-400'}`} />
-          {/* <span className="hidden sm:inline">Add Jurors</span> */}
+          <span className="hidden sm:inline">Add Jurors</span>
         </button>
 
         {/* Interactive Tour / Tutorial Button */}
@@ -389,7 +389,7 @@ export const Navbar: React.FC<NavbarProps> = ({
             title="Interactive Courtroom Tour & Tutorial"
           >
             <HelpCircle className="w-3.5 h-3.5" />
-            {/* <span className="hidden md:inline">Tutorial</span> */}
+            <span className="hidden md:inline">Tutorial</span>
           </button>
         )}
 

@@ -1,22 +1,33 @@
 // Client-Side Cryptographic Utilities for Empanel Zero-Knowledge E2EE Sync
-// Uses native WebCrypto CSPRNG & AES-256-GCM exclusively (no Math.random or custom JS cipher fallbacks).
+// Uses native WebCrypto CSPRNG, Ephemeral ECDH (P-256), HKDF-SHA256 & AES-256-GCM exclusively.
 //
-// Pairing Code Design (12-char Crockford Base32: XXXX-YYYY-ZZZZ):
-// - First 4 chars (XXXX, 20 bits): Public room routing prefix -> deriveRoomId() hashes ONLY XXXX.
-// - Last 8 chars (YYYYZZZZ, 40 bits): Secret key material -> NEVER enters roomId; combined with
-//   XXXX as salt into 210,000-iteration PBKDF2-HMAC-SHA256 to derive the 256-bit AES-GCM key.
-// As a result, observing `/api/relay?room=<roomId>` reveals zero bits of the key secret.
+// Pairing Design (4-Char Room Code + Ephemeral ECDH + 4-Digit SAS):
+// - 4-char unambiguous Crockford Base32 room code (XXXX, 20 bits): used ONLY to locate the signaling room.
+// - Ephemeral ECDH P-256 key exchange: both peers derive a non-extractable 256-bit AES-GCM session key
+//   plus a 4-digit Short Authentication String (SAS, e.g. "4829") bound to both public keys and peer IDs.
+// - QR / direct links optionally carry an 80-bit `#join=XXXX&qr=...` fragment secret for 0-tap approval.
 
 // Exact 32-character unambiguous alphabet (24 letters excluding I & O + 8 digits excluding 0 & 1 = 32 = 2^5 -> zero modulo bias)
 export const PIN_CHARSET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
-const ROOM_KDF_DOMAIN = 'empanel-zk-room-v2';
-const KEY_KDF_DOMAIN = 'empanel-zk-aes256gcm-v2';
-const PBKDF2_ITERATIONS = 210000;
+const ROOM_KDF_DOMAIN = 'empanel-zk-room-v3';
+const ECDH_KEY_INFO_PREFIX = 'empanel-ecdh-aes256gcm-v3';
+const ECDH_SAS_INFO_PREFIX = 'empanel-ecdh-sas-v3';
 
-export const PIN_LENGTH = 12; // 4 room locator chars + 8 secret key chars
+export const PIN_LENGTH = 4; // 4-character room code (XXXX)
+export const QR_SECRET_LENGTH = 16; // 80-bit URL-fragment token for 0-tap QR auto-approval
 
 export type EmpanelKey = CryptoKey;
+
+export interface EcdhKeyPairMaterial {
+  privateKey: CryptoKey;
+  publicKeyB64: string;
+}
+
+export interface DerivedEcdhSession {
+  sessionKey: EmpanelKey;
+  sasCode: string; // 4-digit verification code ("0000"-"9999")
+}
 
 function getWebCrypto(): Crypto {
   const c = typeof globalThis !== 'undefined' ? globalThis.crypto : undefined;
@@ -35,112 +46,6 @@ function getSecureRandomBytes(len: number): Uint8Array {
   return bytes;
 }
 
-/**
- * Strips whitespace and hyphens and normalizes to uppercase.
- */
-export function normalizePin(pin: string): string {
-  return pin.replace(/[\s-]/g, '').toUpperCase();
-}
-
-/**
- * Generates an unbiased 12-character pairing code (e.g. "K7MP-Q9WX-3F2B").
- * Because PIN_CHARSET.length === 32 (2^5), `bytes[i] & 31` has strictly zero modulo bias.
- */
-export function generatePin(): string {
-  const values = getSecureRandomBytes(PIN_LENGTH);
-  let code = '';
-  for (let i = 0; i < PIN_LENGTH; i++) {
-    code += PIN_CHARSET[values[i] & 31];
-  }
-  return code;
-}
-
-/**
- * Formats a normalized 12-character code into readable groups of 4 ("XXXX-YYYY-ZZZZ").
- */
-export function formatPin(pin: string): string {
-  const clean = normalizePin(pin);
-  if (clean.length <= 4) return clean;
-  if (clean.length <= 8) return `${clean.slice(0, 4)}-${clean.slice(4)}`;
-  return `${clean.slice(0, 4)}-${clean.slice(4, 8)}-${clean.slice(8, 12)}`;
-}
-
-/**
- * Validates whether a pairing code is a valid 12-character Crockford Base32 session code.
- */
-export function isValidPin(pin: string): boolean {
-  const clean = normalizePin(pin);
-  if (clean.length !== PIN_LENGTH) return false;
-  for (const ch of clean) {
-    if (!PIN_CHARSET.includes(ch)) return false;
-  }
-  return true;
-}
-
-/**
- * Derives the public WebSocket room identifier ONLY from the first 4 characters of the code.
- * The remaining 8 secret key characters are never included in the room hash, ensuring the
- * signaling relay cannot invert `roomId` to recover the encryption key.
- */
-export async function deriveRoomId(pin: string): Promise<string> {
-  const clean = normalizePin(pin);
-  if (!isValidPin(clean)) {
-    throw new Error('Invalid pairing code');
-  }
-  const c = getWebCrypto();
-  const roomPrefix = clean.slice(0, 4);
-  const data = new TextEncoder().encode(`${ROOM_KDF_DOMAIN}:${roomPrefix}`);
-  const hashBuffer = await c.subtle.digest('SHA-256', data);
-  const hashArray = Array.from(new Uint8Array(hashBuffer));
-  return hashArray
-    .slice(0, 16)
-    .map(b => b.toString(16).padStart(2, '0'))
-    .join('');
-}
-
-/**
- * Derives a non-extractable 256-bit AES-GCM key from the 8-character secret suffix,
- * domain-separated and salted with the 4-character room prefix via 210,000 rounds of PBKDF2-SHA256.
- */
-export async function deriveKeyFromPin(pin: string): Promise<EmpanelKey> {
-  const clean = normalizePin(pin);
-  if (!isValidPin(clean)) {
-    throw new Error('Invalid pairing code');
-  }
-  const c = getWebCrypto();
-  const roomPrefix = clean.slice(0, 4);
-  const secretSuffix = clean.slice(4); // 40 bits of key entropy unseen by relay
-
-  const secretBytes = new TextEncoder().encode(secretSuffix);
-  const perRoomSalt = new TextEncoder().encode(`${KEY_KDF_DOMAIN}:${roomPrefix}`);
-
-  const keyMaterial = await c.subtle.importKey(
-    'raw',
-    secretBytes,
-    { name: 'PBKDF2' },
-    false,
-    ['deriveKey']
-  );
-
-  return c.subtle.deriveKey(
-    {
-      name: 'PBKDF2',
-      salt: perRoomSalt,
-      iterations: PBKDF2_ITERATIONS,
-      hash: 'SHA-256',
-    },
-    keyMaterial,
-    { name: 'AES-GCM', length: 256 },
-    false,
-    ['encrypt', 'decrypt']
-  );
-}
-
-export interface EncryptedEnvelope {
-  iv: string; // Base64 12-byte random IV
-  ciphertext: string; // Base64 AES-256-GCM ciphertext + 128-bit auth tag
-}
-
 function arrayBufferToBase64(buffer: ArrayBuffer | Uint8Array): string {
   const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
   let binary = '';
@@ -157,6 +62,200 @@ function base64ToArrayBuffer(base64: string): ArrayBuffer {
     bytes[i] = binary.charCodeAt(i);
   }
   return bytes.buffer;
+}
+
+/**
+ * Strips whitespace and hyphens and normalizes to uppercase.
+ */
+export function normalizePin(pin: string): string {
+  return pin.replace(/[\s-]/g, '').toUpperCase();
+}
+
+/**
+ * Generates an unbiased 4-character room code (e.g. "K7M9").
+ * Because PIN_CHARSET.length === 32 (2^5), `bytes[i] & 31` has strictly zero modulo bias.
+ */
+export function generatePin(): string {
+  const values = getSecureRandomBytes(PIN_LENGTH);
+  let code = '';
+  for (let i = 0; i < PIN_LENGTH; i++) {
+    code += PIN_CHARSET[values[i] & 31];
+  }
+  return code;
+}
+
+/**
+ * Generates an 80-bit random QR auto-approval token using PIN_CHARSET.
+ */
+export function generateQrSecret(): string {
+  const values = getSecureRandomBytes(QR_SECRET_LENGTH);
+  let token = '';
+  for (let i = 0; i < QR_SECRET_LENGTH; i++) {
+    token += PIN_CHARSET[values[i] & 31];
+  }
+  return token;
+}
+
+/**
+ * Formats a normalized 4-character room code (uppercase).
+ */
+export function formatPin(pin: string): string {
+  return normalizePin(pin).slice(0, PIN_LENGTH);
+}
+
+/**
+ * Validates whether a room code is a valid 4-character Crockford Base32 code.
+ */
+export function isValidPin(pin: string): boolean {
+  const clean = normalizePin(pin);
+  if (clean.length !== PIN_LENGTH) return false;
+  for (const ch of clean) {
+    if (!PIN_CHARSET.includes(ch)) return false;
+  }
+  return true;
+}
+
+/**
+ * Derives the public WebSocket room identifier from the 4-character room code.
+ */
+export async function deriveRoomId(pin: string): Promise<string> {
+  const clean = normalizePin(pin);
+  if (!isValidPin(clean)) {
+    throw new Error('Invalid 4-character room code');
+  }
+  const c = getWebCrypto();
+  const data = new TextEncoder().encode(`${ROOM_KDF_DOMAIN}:${clean}`);
+  const hashBuffer = await c.subtle.digest('SHA-256', data);
+  const hashArray = Array.from(new Uint8Array(hashBuffer));
+  return hashArray
+    .slice(0, 16)
+    .map(b => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+/**
+ * Generates an ephemeral ECDH P-256 keypair and exports the uncompressed public key as Base64.
+ */
+export async function generateEcdhKeyPair(): Promise<EcdhKeyPairMaterial> {
+  const c = getWebCrypto();
+  const keyPair = await c.subtle.generateKey(
+    { name: 'ECDH', namedCurve: 'P-256' },
+    false,
+    ['deriveBits']
+  );
+  const rawPub = await c.subtle.exportKey('raw', keyPair.publicKey);
+  return {
+    privateKey: keyPair.privateKey,
+    publicKeyB64: arrayBufferToBase64(rawPub),
+  };
+}
+
+/**
+ * Derives a pairwise non-extractable 256-bit AES-GCM session key and a 4-digit SAS verification
+ * code from an ephemeral ECDH P-256 exchange, bound to the room code, peer IDs, and public keys.
+ */
+export async function deriveEcdhSessionAndSas(params: {
+  localPrivateKey: CryptoKey;
+  localPublicKeyB64: string;
+  remotePublicKeyB64: string;
+  hostPeerId: string;
+  joinerPeerId: string;
+  roomCode: string;
+}): Promise<DerivedEcdhSession> {
+  const c = getWebCrypto();
+  const remotePubKey = await c.subtle.importKey(
+    'raw',
+    base64ToArrayBuffer(params.remotePublicKeyB64),
+    { name: 'ECDH', namedCurve: 'P-256' },
+    false,
+    []
+  );
+
+  const sharedBits = await c.subtle.deriveBits(
+    { name: 'ECDH', public: remotePubKey },
+    params.localPrivateKey,
+    256
+  );
+
+  const hkdfKey = await c.subtle.importKey('raw', sharedBits, 'HKDF', false, [
+    'deriveKey',
+    'deriveBits',
+  ]);
+
+  const sortedPubs = [params.localPublicKeyB64, params.remotePublicKeyB64].sort().join('|');
+  const cleanRoom = normalizePin(params.roomCode);
+  const transcript = `${cleanRoom}|${params.hostPeerId}|${params.joinerPeerId}|${sortedPubs}`;
+  const saltBytes = new TextEncoder().encode(`salt:${cleanRoom}`);
+
+  const sessionKey = await c.subtle.deriveKey(
+    {
+      name: 'HKDF',
+      hash: 'SHA-256',
+      salt: saltBytes,
+      info: new TextEncoder().encode(`${ECDH_KEY_INFO_PREFIX}:${transcript}`),
+    },
+    hkdfKey,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt', 'decrypt']
+  );
+
+  const sasBits = await c.subtle.deriveBits(
+    {
+      name: 'HKDF',
+      hash: 'SHA-256',
+      salt: saltBytes,
+      info: new TextEncoder().encode(`${ECDH_SAS_INFO_PREFIX}:${transcript}`),
+    },
+    hkdfKey,
+    32
+  );
+  const sasNum = new DataView(sasBits).getUint32(0, false) % 10000;
+  const sasCode = String(sasNum).padStart(4, '0');
+
+  return { sessionKey, sasCode };
+}
+
+/**
+ * Computes a SHA-256 proof binding the QR fragment secret to the peer's ephemeral public key and challenge.
+ */
+export async function computeQrProof(
+  qrSecret: string,
+  challenge: string,
+  peerId: string,
+  publicKeyB64: string
+): Promise<string> {
+  const c = getWebCrypto();
+  const payload = `${qrSecret}|${challenge}|${peerId}|${publicKeyB64}`;
+  const digest = await c.subtle.digest('SHA-256', new TextEncoder().encode(payload));
+  return Array.from(new Uint8Array(digest))
+    .map(b => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+/**
+ * Verifies a QR proof in constant time.
+ */
+export async function verifyQrProof(
+  qrSecret: string,
+  challenge: string,
+  peerId: string,
+  publicKeyB64: string,
+  providedProof: string
+): Promise<boolean> {
+  if (!qrSecret || !providedProof) return false;
+  const expected = await computeQrProof(qrSecret, challenge, peerId, publicKeyB64);
+  if (expected.length !== providedProof.length) return false;
+  let diff = 0;
+  for (let i = 0; i < expected.length; i++) {
+    diff |= expected.charCodeAt(i) ^ providedProof.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+export interface EncryptedEnvelope {
+  iv: string; // Base64 12-byte random IV
+  ciphertext: string; // Base64 AES-256-GCM ciphertext + 128-bit auth tag
 }
 
 /**

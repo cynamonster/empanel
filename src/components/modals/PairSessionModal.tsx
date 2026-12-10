@@ -33,11 +33,16 @@ export const PairSessionModal: React.FC<PairSessionModalProps> = ({
     syncStatus,
     syncRole,
     syncPin,
+    syncQrSecret,
+    localSasCode,
+    pendingJoinRequests,
     connectedPeers,
     peerDisplayName,
     setPeerDisplayName,
     startHostingSync,
     joinSyncSession,
+    approveJoinRequest,
+    rejectJoinRequest,
     disconnectSync,
   } = useCase();
 
@@ -82,7 +87,7 @@ export const PairSessionModal: React.FC<PairSessionModalProps> = ({
     }
   }, [isOpen]);
 
-  // Fragment-only join URL (#join=XXXX-YYYY-ZZZZ) so secret key material is NEVER transmitted in HTTP requests or server logs
+  // Fragment-only join URL (#join=XXXX&qr=...) so QR secret is NEVER transmitted in HTTP requests or server logs
   const mobileJoinUrl = useMemo(() => {
     if (!syncPin) return '';
     const hostname = window.location.hostname;
@@ -91,8 +96,9 @@ export const PairSessionModal: React.FC<PairSessionModalProps> = ({
     const targetHost = isLocal && lanIp
       ? `${lanIp}${portPart ? `:${portPart}` : ''}`
       : window.location.host;
-    return `${window.location.protocol}//${targetHost}/#join=${formatPin(syncPin)}`;
-  }, [syncPin, lanIp, lanPort]);
+    const qrPart = syncQrSecret ? `&qr=${syncQrSecret}` : '';
+    return `${window.location.protocol}//${targetHost}/#join=${formatPin(syncPin)}${qrPart}`;
+  }, [syncPin, syncQrSecret, lanIp, lanPort]);
 
   const qrData = useMemo(() => {
     if (!mobileJoinUrl) return null;
@@ -127,20 +133,20 @@ export const PairSessionModal: React.FC<PairSessionModalProps> = ({
 
     if (isOpen && syncStatus === 'error' && isSubmitting) {
       setIsSubmitting(false);
-      setErrorMessage('Authentication failed. Verify the 12-character session code on the host screen.');
+      setErrorMessage('Connection failed or declined by Host. Check the 4-character Room Code.');
     }
 
     prevStatusRef.current = syncStatus;
   }, [isOpen, tab, syncRole, syncStatus, isSubmitting, onClose]);
 
   useEffect(() => {
-    if (!isSubmitting) return;
+    if (!isSubmitting || syncStatus === 'awaiting_approval') return;
     const timeout = setTimeout(() => {
       setIsSubmitting(false);
       setErrorMessage('Connection timed out. Ensure the host session is active.');
     }, 15000);
     return () => clearTimeout(timeout);
-  }, [isSubmitting]);
+  }, [isSubmitting, syncStatus]);
 
   useEffect(() => {
     if (isOpen) {
@@ -189,7 +195,7 @@ export const PairSessionModal: React.FC<PairSessionModalProps> = ({
     e.preventDefault();
     const clean = normalizePin(inputPin);
     if (!isValidPin(clean)) {
-      setErrorMessage('Enter a valid 12-character code (XXXX-YYYY-ZZZZ, excluding I, O, 0, 1)');
+      setErrorMessage('Enter a valid 4-character Room Code (e.g. K7M9, excluding I, O, 0, 1)');
       return;
     }
 
@@ -239,7 +245,7 @@ export const PairSessionModal: React.FC<PairSessionModalProps> = ({
                 Zero-Knowledge Co-Counsel Sync
               </h2>
               <p className="text-xs text-slate-400">
-                Split-key AES-256-GCM pairing • Relay never sees secret key suffix
+                Ephemeral ECDH P-256 + AES-256-GCM • Zero-knowledge relay
               </p>
             </div>
           </div>
@@ -378,15 +384,72 @@ export const PairSessionModal: React.FC<PairSessionModalProps> = ({
                     </div>
                   )}
 
+                  {pendingJoinRequests.length > 0 && (
+                    <div className="bg-amber-950/50 border border-amber-500/50 rounded-xl p-3.5 space-y-2.5 animate-in fade-in duration-150">
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-bold text-amber-300 flex items-center gap-1.5">
+                          <Lock className="w-3.5 h-3.5 text-amber-400" />
+                          <span>Pending Device Verification ({pendingJoinRequests.length})</span>
+                        </span>
+                        <span className="text-[10px] text-amber-200/80">Match 4-digit code on device</span>
+                      </div>
+                      {pendingJoinRequests.map(req => {
+                        const roleLabel =
+                          req.role === 'second_chair'
+                            ? 'Second Chair'
+                            : req.role === 'podium'
+                            ? 'First Chair (Podium)'
+                            : 'Viewer';
+                        return (
+                          <div
+                            key={req.peerId}
+                            className="flex flex-wrap items-center justify-between gap-2 bg-slate-900/90 border border-amber-500/30 rounded-lg px-3 py-2"
+                          >
+                            <div className="min-w-0">
+                              <div className="text-xs font-semibold text-slate-100 truncate">
+                                {req.displayName || roleLabel}
+                              </div>
+                              <div className="text-[10px] text-slate-400">
+                                {roleLabel} • Verify SAS:{' '}
+                                <span className="font-mono font-black text-amber-300 text-xs tracking-widest">
+                                  {req.sasCode}
+                                </span>
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => rejectJoinRequest(req.peerId)}
+                                className="px-2.5 py-1 bg-slate-800 hover:bg-rose-950/70 text-slate-300 hover:text-rose-300 border border-slate-700 rounded-lg text-xs font-medium"
+                              >
+                                Reject
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => approveJoinRequest(req.peerId)}
+                                className="px-3 py-1 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-xs font-bold shadow-sm"
+                              >
+                                Approve ({req.sasCode})
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
                   <div className="bg-slate-950/70 border border-slate-800 rounded-2xl p-4 sm:p-5 text-center space-y-3">
+                    <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                      4-Character Room Code
+                    </div>
                     <div className="flex items-center justify-center gap-2.5">
-                      <div className="font-mono text-xl sm:text-2xl font-black tracking-wider text-indigo-300 bg-slate-900 border-2 border-indigo-500/40 px-4 py-2.5 rounded-2xl shadow-inner select-all">
+                      <div className="font-mono text-3xl sm:text-4xl font-black tracking-[0.28em] text-indigo-300 bg-slate-900 border-2 border-indigo-500/40 px-6 py-2.5 rounded-2xl shadow-inner select-all">
                         {formatPin(syncPin)}
                       </div>
                       <button
                         type="button"
                         onClick={handleCopyPin}
-                        title="Copy Session Code"
+                        title="Copy Room Code"
                         className="p-3 bg-slate-800 hover:bg-slate-750 border border-slate-700 text-slate-300 hover:text-white rounded-xl transition-colors shadow"
                       >
                         {copied ? <Check className="w-5 h-5 text-emerald-400" /> : <Copy className="w-5 h-5" />}
@@ -395,7 +458,7 @@ export const PairSessionModal: React.FC<PairSessionModalProps> = ({
 
                     <div className="flex items-center justify-center gap-1.5 text-[11px] text-emerald-300/90">
                       <Lock className="w-3 h-3" />
-                      <span>First 4 chars route room • Last 8 chars derive local AES-256-GCM key</span>
+                      <span>QR auto-approves • Manual code entry uses 4-digit ECDH verification</span>
                     </div>
 
                     {qrData && (
@@ -451,27 +514,54 @@ export const PairSessionModal: React.FC<PairSessionModalProps> = ({
               ) : (
                 <div className="text-center py-6">
                   <RefreshCw className="w-6 h-6 animate-spin text-indigo-400 mx-auto" />
-                  <p className="text-xs text-slate-400 mt-2">Generating 12-character session code...</p>
+                  <p className="text-xs text-slate-400 mt-2">Generating 4-character room code...</p>
                 </div>
               )}
             </div>
           ) : (
             <form onSubmit={handleJoin} className="space-y-4">
+              {syncStatus === 'awaiting_approval' && localSasCode && (
+                <div className="bg-indigo-950/60 border-2 border-indigo-500/50 rounded-2xl p-4 text-center space-y-2 animate-in fade-in duration-150">
+                  <div className="text-xs font-bold text-indigo-200 flex items-center justify-center gap-1.5">
+                    <Lock className="w-3.5 h-3.5 text-indigo-400" />
+                    <span>Awaiting Host Approval</span>
+                  </div>
+                  <p className="text-[11px] text-slate-300">
+                    Confirm this 4-digit ECDH verification code matches the Host screen:
+                  </p>
+                  <div className="font-mono text-3xl font-black tracking-[0.25em] text-amber-300 bg-slate-900 border border-amber-500/40 inline-block px-5 py-2 rounded-xl">
+                    {localSasCode}
+                  </div>
+                  <div className="pt-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsSubmitting(false);
+                        disconnectSync();
+                      }}
+                      className="text-xs text-slate-400 hover:text-rose-300 underline"
+                    >
+                      Cancel Request
+                    </button>
+                  </div>
+                </div>
+              )}
+
               <div className="space-y-2">
                 <label className="text-xs font-semibold text-slate-300 block">
-                  Enter 12-Character Session Code from Host Console:
+                  Enter 4-Character Room Code from Host Console:
                 </label>
                 <input
                   ref={pinInputRef}
                   type="text"
-                  maxLength={14}
-                  placeholder="XXXX-YYYY-ZZZZ"
+                  maxLength={4}
+                  placeholder="K7M9"
                   value={inputPin}
                   onChange={(e) => {
                     const raw = e.target.value.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, PIN_LENGTH);
                     setInputPin(formatPin(raw));
                   }}
-                  className="w-full px-4 py-3 bg-slate-950 border-2 border-slate-700 focus:border-indigo-500 rounded-xl font-mono text-center text-xl sm:text-2xl tracking-wider text-indigo-300 focus:outline-none focus:ring-4 focus:ring-indigo-500/20"
+                  className="w-full px-4 py-3 bg-slate-950 border-2 border-slate-700 focus:border-indigo-500 rounded-xl font-mono text-center text-3xl tracking-[0.35em] text-indigo-300 focus:outline-none focus:ring-4 focus:ring-indigo-500/20"
                 />
               </div>
 

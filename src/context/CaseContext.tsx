@@ -11,6 +11,7 @@ import {
   type WhisperMessage,
   type SyncRole,
   type ConnectedPeer,
+  type PendingJoinRequest,
 } from '../types';
 import { db, createDefaultCase, getSavedViewerPin, saveViewerPin, clearSavedViewerPin, type NewCaseOptions } from '../db';
 import { getDemoCaseData } from '../data/demoCase';
@@ -46,6 +47,9 @@ interface CaseContextValue {
   syncStatus: SyncStatus;
   syncRole: SyncRole;
   syncPin: string | null;
+  syncQrSecret: string | null;
+  localSasCode: string | null;
+  pendingJoinRequests: PendingJoinRequest[];
   syncAttempts: { current: number; max: number };
   syncLatency: number | null;
   connectedPeers: ConnectedPeer[];
@@ -53,7 +57,9 @@ interface CaseContextValue {
   setPeerDisplayName: (name: string) => void;
   sessionEndedPrompt: boolean;
   startHostingSync: (displayName?: string) => Promise<string>;
-  joinSyncSession: (pin: string, requestedRole?: 'second_chair' | 'podium', displayName?: string) => Promise<void>;
+  joinSyncSession: (pin: string, requestedRole?: 'second_chair' | 'podium', displayName?: string, qrSecret?: string) => Promise<void>;
+  approveJoinRequest: (peerId: string) => Promise<void>;
+  rejectJoinRequest: (peerId: string) => void;
   changeSyncRole: (newRole: 'second_chair' | 'podium') => Promise<void>;
   resolveSessionEnded: (keepLocalCopy: boolean) => Promise<void>;
   burnSyncRoom: () => void;
@@ -162,6 +168,9 @@ export const CaseProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [syncStatus, setSyncStatus] = useState<SyncStatus>('idle');
   const [syncRole, setSyncRole] = useState<SyncRole>(null);
   const [syncPin, setSyncPin] = useState<string | null>(null);
+  const [syncQrSecret, setSyncQrSecret] = useState<string | null>(null);
+  const [localSasCode, setLocalSasCode] = useState<string | null>(null);
+  const [pendingJoinRequests, setPendingJoinRequests] = useState<PendingJoinRequest[]>([]);
   const [syncAttempts, setSyncAttempts] = useState<{ current: number; max: number }>({ current: 0, max: 3 });
   const [syncLatency, setSyncLatency] = useState<number | null>(null);
   const [connectedPeers, setConnectedPeers] = useState<ConnectedPeer[]>([]);
@@ -369,6 +378,12 @@ export const CaseProvider: React.FC<{ children: React.ReactNode }> = ({ children
       },
       onPeersChange: (peers) => {
         setConnectedPeers(peers);
+      },
+      onPendingRequestsChange: (requests) => {
+        setPendingJoinRequests(requests);
+      },
+      onSasReady: (sas) => {
+        setLocalSasCode(sas);
       },
       onHostDisconnected: () => {
         setSessionEndedPrompt(true);
@@ -1450,14 +1465,18 @@ export const CaseProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const pin = generatePin();
     setSyncPin(pin);
     setSyncRole('host');
+    setLocalSasCode(null);
+    setPendingJoinRequests([]);
     await syncSession.startHosting(pin, displayName ?? peerDisplayName);
+    setSyncQrSecret(syncSession.getQrSecret());
     return pin;
   };
 
   const joinSyncSession = async (
     pin: string,
     requestedRole: 'second_chair' | 'podium' = 'second_chair',
-    displayName?: string
+    displayName?: string,
+    qrSecret?: string
   ): Promise<void> => {
     if (displayName !== undefined) {
       setPeerDisplayName(displayName);
@@ -1466,13 +1485,24 @@ export const CaseProvider: React.FC<{ children: React.ReactNode }> = ({ children
       priorCaseIdRef.current = activeCaseRef.current.id;
     }
     setSyncPin(pin);
+    setSyncQrSecret(null);
+    setLocalSasCode(null);
+    setPendingJoinRequests([]);
     setSyncRole(requestedRole);
     try {
       localStorage.setItem('empanel_viewer_role', requestedRole);
     } catch (e) {}
     await saveViewerPin(pin);
-    await syncSession.joinSession(pin, requestedRole, displayName ?? peerDisplayName);
+    await syncSession.joinSession(pin, requestedRole, displayName ?? peerDisplayName, qrSecret);
     setViewMode(requestedRole === 'podium' ? 'podium' : 'table');
+  };
+
+  const approveJoinRequest = async (peerId: string): Promise<void> => {
+    await syncSession.approvePeer(peerId);
+  };
+
+  const rejectJoinRequest = (peerId: string): void => {
+    syncSession.rejectPeer(peerId);
   };
 
   const changeSyncRole = async (newRole: 'second_chair' | 'podium'): Promise<void> => {
@@ -1492,6 +1522,9 @@ export const CaseProvider: React.FC<{ children: React.ReactNode }> = ({ children
     } catch (e) {}
     syncSession.cleanup();
     setSyncPin(null);
+    setSyncQrSecret(null);
+    setLocalSasCode(null);
+    setPendingJoinRequests([]);
     setSyncRole(null);
     setConnectedPeers([]);
     setSyncStatus('idle');
@@ -1534,6 +1567,9 @@ export const CaseProvider: React.FC<{ children: React.ReactNode }> = ({ children
     } catch (e) {}
     syncSession.disconnect();
     setSyncPin(null);
+    setSyncQrSecret(null);
+    setLocalSasCode(null);
+    setPendingJoinRequests([]);
     setSyncRole(null);
     setConnectedPeers([]);
     setSyncStatus('idle');
@@ -1910,6 +1946,9 @@ export const CaseProvider: React.FC<{ children: React.ReactNode }> = ({ children
     syncStatus,
     syncRole,
     syncPin,
+    syncQrSecret,
+    localSasCode,
+    pendingJoinRequests,
     syncAttempts,
     syncLatency,
     connectedPeers,
@@ -1918,6 +1957,8 @@ export const CaseProvider: React.FC<{ children: React.ReactNode }> = ({ children
     sessionEndedPrompt,
     startHostingSync,
     joinSyncSession,
+    approveJoinRequest,
+    rejectJoinRequest,
     changeSyncRole,
     resolveSessionEnded,
     burnSyncRoom,
@@ -1974,6 +2015,9 @@ export const CaseProvider: React.FC<{ children: React.ReactNode }> = ({ children
     syncStatus,
     syncRole,
     syncPin,
+    syncQrSecret,
+    localSasCode,
+    pendingJoinRequests,
     syncAttempts,
     syncLatency,
     connectedPeers,

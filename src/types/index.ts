@@ -150,14 +150,23 @@ export interface ConnectedPeer {
   joinedAt: number;
 }
 
-export type SyncStatus = 
-  | 'idle' 
-  | 'hosting' 
-  | 'joining' 
+export interface PendingJoinRequest {
+  peerId: string;
+  role: 'second_chair' | 'podium' | 'viewer';
+  displayName?: string;
+  sasCode: string;
+  requestedAt: number;
+}
+
+export type SyncStatus =
+  | 'idle'
+  | 'hosting'
+  | 'joining'
+  | 'awaiting_approval'
   | 'reconnecting'
-  | 'connected_p2p' 
-  | 'connected_relay' 
-  | 'burned' 
+  | 'connected_p2p'
+  | 'connected_relay'
+  | 'burned'
   | 'disconnected'
   | 'error';
 

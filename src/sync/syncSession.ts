@@ -1,7 +1,11 @@
 // Peer-to-Peer & E2EE Relay Session Manager for Empanel
 import {
-  deriveKeyFromPin,
   deriveRoomId,
+  generateQrSecret,
+  generateEcdhKeyPair,
+  deriveEcdhSessionAndSas,
+  computeQrProof,
+  verifyQrProof,
   encryptPayload,
   decryptPayload,
   createAuthChallenge,
@@ -9,8 +13,9 @@ import {
   verifyAuthProof,
   type EncryptedEnvelope,
   type EmpanelKey,
+  type EcdhKeyPairMaterial,
 } from './crypto';
-import type { SyncStatus, WhisperMessage, SyncRole, ConnectedPeer } from '../types';
+import type { SyncStatus, WhisperMessage, SyncRole, ConnectedPeer, PendingJoinRequest } from '../types';
 
 export type { SyncRole };
 
@@ -62,16 +67,29 @@ type SyncWireMutation = SyncMutation & {
 };
 
 type SignalingMessage =
-  | { type: 'PEER_JOIN'; peerId: string; role: SyncRole; displayName?: string }
-  | { type: 'AUTH_CHALLENGE'; challenge: string; targetPeerId: string; hostId: string }
-  | { type: 'AUTH_PROOF'; proof: string; peerId: string; role?: SyncRole; displayName?: string }
+  | { type: 'PEER_JOIN'; peerId: string; role: SyncRole; displayName?: string; publicKey: string }
+  | {
+      type: 'AUTH_CHALLENGE';
+      challenge: string;
+      targetPeerId: string;
+      hostId: string;
+      hostPublicKey: string;
+    }
+  | {
+      type: 'AUTH_PROOF';
+      proof: string;
+      qrProof?: string;
+      peerId: string;
+      role?: SyncRole;
+      displayName?: string;
+    }
   | { type: 'AUTH_SUCCESS'; peerId?: string; hostId?: string }
   | { type: 'AUTH_FAIL'; peerId?: string; message?: string }
   | { type: 'BURN_ROOM' }
   | { type: 'WEBRTC_OFFER'; sdp: EncryptedEnvelope; fromPeerId: string; targetPeerId: string }
   | { type: 'WEBRTC_ANSWER'; sdp: EncryptedEnvelope; fromPeerId: string; targetPeerId: string }
   | { type: 'WEBRTC_ICE'; candidate: EncryptedEnvelope; fromPeerId: string; targetPeerId: string }
-  | { type: 'RELAY_MUTATION'; envelope: EncryptedEnvelope; fromPeerId?: string }
+  | { type: 'RELAY_MUTATION'; envelope: EncryptedEnvelope; fromPeerId?: string; targetPeerId?: string }
   | { type: 'PEER_LEAVE'; peerId?: string }
   | { type: 'HOST_DISCONNECT' };
 
@@ -80,6 +98,8 @@ export interface SyncSessionEvents {
   onAttemptChange?: (attempts: number, max: number) => void;
   onPeerJoined?: () => void;
   onPeersChange?: (peers: ConnectedPeer[]) => void;
+  onPendingRequestsChange?: (requests: PendingJoinRequest[]) => void;
+  onSasReady?: (sasCode: string | null) => void;
   onMutationReceived?: (mutation: SyncMutation) => void;
   onWhisperReceived?: (whisper: WhisperMessage) => void;
   onError?: (error: string) => void;
@@ -95,6 +115,19 @@ const RTC_CONFIG: RTCConfiguration = {
 
 const MAX_SEEN_MUTATION_IDS = 1000;
 
+interface PendingPeerAuth {
+  peerId: string;
+  role: 'second_chair' | 'podium' | 'viewer';
+  displayName?: string;
+  publicKey: string;
+  hostEcdh: EcdhKeyPairMaterial;
+  sessionKey: EmpanelKey;
+  sasCode: string;
+  challenge: string;
+  proofVerified: boolean;
+  requestedAt: number;
+}
+
 export class SyncSession {
   private peerId: string = typeof crypto !== 'undefined' && crypto.randomUUID
     ? crypto.randomUUID()
@@ -103,7 +136,12 @@ export class SyncSession {
   private role: SyncRole | null = null;
   private pin: string | null = null;
   private roomId: string | null = null;
-  private cryptoKey: EmpanelKey | null = null;
+  private qrSecret: string | null = null;
+  private joinQrSecret: string | null = null;
+  private localEcdh: EcdhKeyPairMaterial | null = null;
+  private localSasCode: string | null = null;
+  private peerKeys: Map<string, EmpanelKey> = new Map();
+  private pendingApprovals: Map<string, PendingPeerAuth> = new Map();
   private status: SyncStatus = 'idle';
   private peers: Map<string, ConnectedPeer> = new Map();
 
@@ -115,7 +153,6 @@ export class SyncSession {
   private seenMutationIds: Set<string> = new Set();
   private mutationSeq: number = 0;
 
-  private pendingChallenges: Map<string, string> = new Map();
   private events: SyncSessionEvents = {};
   private pingInterval: ReturnType<typeof setInterval> | null = null;
   private joinRetryInterval: ReturnType<typeof setInterval> | null = null;
@@ -200,6 +237,26 @@ export class SyncSession {
     return this.pin;
   }
 
+  public getQrSecret(): string | null {
+    return this.qrSecret;
+  }
+
+  public getLocalSasCode(): string | null {
+    return this.localSasCode;
+  }
+
+  public getPendingRequests(): PendingJoinRequest[] {
+    return Array.from(this.pendingApprovals.values())
+      .filter(p => p.proofVerified)
+      .map(p => ({
+        peerId: p.peerId,
+        role: p.role,
+        displayName: p.displayName,
+        sasCode: p.sasCode,
+        requestedAt: p.requestedAt,
+      }));
+  }
+
   public getFailedAttempts(): { current: number; max: number } {
     return { current: 0, max: 0 };
   }
@@ -231,7 +288,7 @@ export class SyncSession {
   }
 
   /**
-   * Host starts a pairing session with the given PIN.
+   * Host starts a pairing session with the given 4-character room code.
    */
   public async startHosting(pin: string, displayName?: string) {
     this.cleanup();
@@ -242,6 +299,7 @@ export class SyncSession {
     }
     this.role = 'host';
     this.pin = pin;
+    this.qrSecret = generateQrSecret();
     this.hostPeerId = this.peerId;
     this.peers.clear();
     this.peers.set(this.peerId, {
@@ -252,10 +310,10 @@ export class SyncSession {
     });
     this.setStatus('hosting');
     this.events.onPeersChange?.(this.getPeers());
+    this.events.onPendingRequestsChange?.([]);
 
     try {
       this.roomId = await deriveRoomId(pin);
-      this.cryptoKey = await deriveKeyFromPin(pin);
       this.initSignaling();
     } catch (err: any) {
       this.setStatus('error');
@@ -264,9 +322,14 @@ export class SyncSession {
   }
 
   /**
-   * Peer joins a session with the given PIN and initial role.
+   * Peer joins a session with the 4-character room code, initial role, and optional QR secret.
    */
-  public async joinSession(pin: string, initialRole: SyncRole = 'viewer', displayName?: string) {
+  public async joinSession(
+    pin: string,
+    initialRole: SyncRole = 'viewer',
+    displayName?: string,
+    qrSecret?: string
+  ) {
     this.cleanup();
     this.isExplicitDisconnect = false;
     this.reconnectAttempts = 0;
@@ -276,21 +339,23 @@ export class SyncSession {
     }
     this.role = initialRole;
     this.pin = pin;
+    this.joinQrSecret = qrSecret || null;
     this.peers.clear();
     this.setStatus('joining');
 
     try {
       this.roomId = await deriveRoomId(pin);
-      this.cryptoKey = await deriveKeyFromPin(pin);
+      this.localEcdh = await generateEcdhKeyPair();
       this.initSignaling();
 
       const sendJoin = () => {
-        if (this.status === 'joining') {
+        if (this.status === 'joining' && this.localEcdh) {
           this.sendSignalingMessage({
             type: 'PEER_JOIN',
             peerId: this.peerId,
             role: this.role || 'viewer',
             displayName: this.displayName,
+            publicKey: this.localEcdh.publicKeyB64,
           });
         }
       };
@@ -371,12 +436,13 @@ export class SyncSession {
               this.broadcastPeerList();
             }
           } else {
-            if (this.status === 'joining' || this.status === 'reconnecting') {
+            if ((this.status === 'joining' || this.status === 'reconnecting') && this.localEcdh) {
               this.sendSignalingMessage({
                 type: 'PEER_JOIN',
                 peerId: this.peerId,
                 role: this.role || 'viewer',
                 displayName: this.displayName,
+                publicKey: this.localEcdh.publicKeyB64,
               });
             }
           }
@@ -461,71 +527,178 @@ export class SyncSession {
     this.iceCandidateQueues.delete(remotePeerId);
   }
 
+  public async approvePeer(peerId: string): Promise<void> {
+    if (this.role !== 'host') return;
+    const pending = this.pendingApprovals.get(peerId);
+    if (!pending) return;
+
+    this.pendingApprovals.delete(peerId);
+    this.events.onPendingRequestsChange?.(this.getPendingRequests());
+
+    this.peerKeys.set(peerId, pending.sessionKey);
+    const alreadyKnown = this.peers.has(peerId);
+    this.peers.set(peerId, {
+      id: peerId,
+      role: pending.role,
+      displayName: pending.displayName,
+      joinedAt: this.peers.get(peerId)?.joinedAt || Date.now(),
+    });
+    const hasOpenP2P = Array.from(this.dataChannels.values()).some(dc => dc.readyState === 'open');
+    this.setStatus(hasOpenP2P ? 'connected_p2p' : 'connected_relay');
+    this.startHeartbeat();
+    this.sendSignalingMessage({ type: 'AUTH_SUCCESS', peerId, hostId: this.peerId });
+    this.broadcastPeerList();
+    this.events.onPeerJoined?.();
+
+    const existingPc = this.peerConnections.get(peerId);
+    if (!alreadyKnown || !existingPc || existingPc.connectionState === 'failed' || existingPc.connectionState === 'closed') {
+      await this.initWebRTC(true, peerId);
+    }
+  }
+
+  public rejectPeer(peerId: string): void {
+    if (this.role !== 'host') return;
+    if (!this.pendingApprovals.has(peerId)) return;
+    this.pendingApprovals.delete(peerId);
+    this.events.onPendingRequestsChange?.(this.getPendingRequests());
+    this.sendSignalingMessage({
+      type: 'AUTH_FAIL',
+      peerId,
+      message: 'Join request was declined by the Host.',
+    });
+  }
+
   private async handleSignalingMessage(msg: SignalingMessage) {
     switch (msg.type) {
       case 'PEER_JOIN':
-        if (this.role === 'host' && this.cryptoKey && msg.peerId && msg.peerId !== this.peerId) {
-          // Issue a fresh one-time 256-bit challenge per joining peer (prevents static proof replay)
-          const challenge = createAuthChallenge();
-          this.pendingChallenges.set(msg.peerId, challenge);
-          this.sendSignalingMessage({
-            type: 'AUTH_CHALLENGE',
-            challenge,
-            targetPeerId: msg.peerId,
-            hostId: this.peerId,
-          });
+        if (this.role === 'host' && this.pin && msg.peerId && msg.peerId !== this.peerId && msg.publicKey) {
+          const existingPending = this.pendingApprovals.get(msg.peerId);
+          if (existingPending && existingPending.publicKey === msg.publicKey) {
+            this.sendSignalingMessage({
+              type: 'AUTH_CHALLENGE',
+              challenge: existingPending.challenge,
+              targetPeerId: msg.peerId,
+              hostId: this.peerId,
+              hostPublicKey: existingPending.hostEcdh.publicKeyB64,
+            });
+            break;
+          }
+
+          try {
+            const hostEcdh = await generateEcdhKeyPair();
+            const { sessionKey, sasCode } = await deriveEcdhSessionAndSas({
+              localPrivateKey: hostEcdh.privateKey,
+              localPublicKeyB64: hostEcdh.publicKeyB64,
+              remotePublicKeyB64: msg.publicKey,
+              hostPeerId: this.peerId,
+              joinerPeerId: msg.peerId,
+              roomCode: this.pin,
+            });
+            const challenge = createAuthChallenge();
+            this.pendingApprovals.set(msg.peerId, {
+              peerId: msg.peerId,
+              role: (msg.role as any) || 'second_chair',
+              displayName: msg.displayName,
+              publicKey: msg.publicKey,
+              hostEcdh,
+              sessionKey,
+              sasCode,
+              challenge,
+              proofVerified: false,
+              requestedAt: Date.now(),
+            });
+            this.sendSignalingMessage({
+              type: 'AUTH_CHALLENGE',
+              challenge,
+              targetPeerId: msg.peerId,
+              hostId: this.peerId,
+              hostPublicKey: hostEcdh.publicKeyB64,
+            });
+          } catch (e) {
+            this.sendSignalingMessage({ type: 'AUTH_FAIL', peerId: msg.peerId, message: 'Key exchange failed' });
+          }
         }
         break;
 
       case 'AUTH_CHALLENGE':
-        if (this.role !== 'host' && this.cryptoKey && msg.targetPeerId === this.peerId) {
-          this.hostPeerId = msg.hostId;
-          const proof = await computeAuthProof(this.cryptoKey, msg.challenge, this.peerId);
-          this.sendSignalingMessage({
-            type: 'AUTH_PROOF',
-            proof,
-            peerId: this.peerId,
-            role: this.role || 'second_chair',
-            displayName: this.displayName,
-          });
+        if (
+          this.role !== 'host' &&
+          this.localEcdh &&
+          this.pin &&
+          msg.targetPeerId === this.peerId &&
+          msg.hostPublicKey
+        ) {
+          try {
+            this.hostPeerId = msg.hostId;
+            const { sessionKey, sasCode } = await deriveEcdhSessionAndSas({
+              localPrivateKey: this.localEcdh.privateKey,
+              localPublicKeyB64: this.localEcdh.publicKeyB64,
+              remotePublicKeyB64: msg.hostPublicKey,
+              hostPeerId: msg.hostId,
+              joinerPeerId: this.peerId,
+              roomCode: this.pin,
+            });
+            this.peerKeys.set(msg.hostId, sessionKey);
+            this.localSasCode = sasCode;
+            this.events.onSasReady?.(sasCode);
+            if (!this.joinQrSecret) {
+              this.setStatus('awaiting_approval');
+            }
+            if (this.joinRetryInterval) {
+              clearInterval(this.joinRetryInterval);
+              this.joinRetryInterval = null;
+            }
+            const proof = await computeAuthProof(sessionKey, msg.challenge, this.peerId);
+            const qrProof = this.joinQrSecret
+              ? await computeQrProof(this.joinQrSecret, msg.challenge, this.peerId, this.localEcdh.publicKeyB64)
+              : undefined;
+            this.sendSignalingMessage({
+              type: 'AUTH_PROOF',
+              proof,
+              qrProof,
+              peerId: this.peerId,
+              role: this.role || 'second_chair',
+              displayName: this.displayName,
+            });
+          } catch (e) {
+            this.setStatus('error');
+            this.events.onError?.('ECDH key agreement failed.');
+          }
         }
         break;
 
       case 'AUTH_PROOF':
-        if (this.role === 'host' && this.cryptoKey && msg.peerId) {
-          const expectedChallenge = this.pendingChallenges.get(msg.peerId);
-          if (!expectedChallenge) break;
-          // Consume one-time nonce immediately to prevent replay
-          this.pendingChallenges.delete(msg.peerId);
+        if (this.role === 'host' && msg.peerId) {
+          const pending = this.pendingApprovals.get(msg.peerId);
+          if (!pending || pending.proofVerified) break;
 
           const isValid = await verifyAuthProof(
-            this.cryptoKey,
-            expectedChallenge,
+            pending.sessionKey,
+            pending.challenge,
             msg.proof,
             msg.peerId
           );
-          if (isValid) {
-            const joiningPeerId = msg.peerId;
-            const alreadyKnown = this.peers.has(joiningPeerId);
-            this.peers.set(joiningPeerId, {
-              id: joiningPeerId,
-              role: (msg.role as any) || 'second_chair',
-              displayName: msg.displayName,
-              joinedAt: this.peers.get(joiningPeerId)?.joinedAt || Date.now(),
-            });
-            const hasOpenP2P = Array.from(this.dataChannels.values()).some(dc => dc.readyState === 'open');
-            this.setStatus(hasOpenP2P ? 'connected_p2p' : 'connected_relay');
-            this.startHeartbeat();
-            this.sendSignalingMessage({ type: 'AUTH_SUCCESS', peerId: joiningPeerId, hostId: this.peerId });
-            this.broadcastPeerList();
-            this.events.onPeerJoined?.();
+          if (!isValid) {
+            this.pendingApprovals.delete(msg.peerId);
+            this.sendSignalingMessage({ type: 'AUTH_FAIL', peerId: msg.peerId, message: 'Cryptographic handshake failed' });
+            break;
+          }
 
-            const existingPc = this.peerConnections.get(joiningPeerId);
-            if (!alreadyKnown || !existingPc || existingPc.connectionState === 'failed' || existingPc.connectionState === 'closed') {
-              await this.initWebRTC(true, joiningPeerId);
-            }
+          pending.role = (msg.role as any) || pending.role;
+          if (msg.displayName !== undefined) {
+            pending.displayName = msg.displayName;
+          }
+          pending.proofVerified = true;
+
+          // Auto-approve immediately if peer presented a valid QR fragment secret
+          if (
+            msg.qrProof &&
+            this.qrSecret &&
+            (await verifyQrProof(this.qrSecret, pending.challenge, msg.peerId, pending.publicKey, msg.qrProof))
+          ) {
+            await this.approvePeer(msg.peerId);
           } else {
-            this.sendSignalingMessage({ type: 'AUTH_FAIL', peerId: msg.peerId, message: 'Incorrect session code' });
+            this.events.onPendingRequestsChange?.(this.getPendingRequests());
           }
         }
         break;
@@ -566,7 +739,7 @@ export class SyncSession {
             this.joinRetryInterval = null;
           }
           this.setStatus('error');
-          this.events.onError?.('Incorrect PIN. Please re-enter the PIN from the host screen.');
+          this.events.onError?.(msg.message || 'Connection declined by Host. Check the 4-character Room Code.');
         }
         break;
 
@@ -575,8 +748,9 @@ export class SyncSession {
         this.setStatus('disconnected');
         break;
 
-      case 'WEBRTC_OFFER':
-        if (this.role !== 'host' && this.cryptoKey && msg.targetPeerId === this.peerId) {
+      case 'WEBRTC_OFFER': {
+        const remoteKey = this.peerKeys.get(msg.fromPeerId);
+        if (this.role !== 'host' && remoteKey && msg.targetPeerId === this.peerId) {
           try {
             const remoteId = msg.fromPeerId;
             this.hostPeerId = remoteId;
@@ -587,20 +761,22 @@ export class SyncSession {
             if (!pc || pc.signalingState !== 'stable') {
               return;
             }
-            const offer = await decryptPayload<RTCSessionDescriptionInit>(this.cryptoKey, msg.sdp);
+            const offer = await decryptPayload<RTCSessionDescriptionInit>(remoteKey, msg.sdp);
             await this.handleOffer(remoteId, offer);
           } catch (e) {
             // Relay transport remains active if WebRTC negotiation cannot complete
           }
         }
         break;
+      }
 
-      case 'WEBRTC_ANSWER':
-        if (this.role === 'host' && this.cryptoKey && msg.targetPeerId === this.peerId) {
+      case 'WEBRTC_ANSWER': {
+        const remoteKey = this.peerKeys.get(msg.fromPeerId);
+        if (this.role === 'host' && remoteKey && msg.targetPeerId === this.peerId) {
           const pc = this.peerConnections.get(msg.fromPeerId);
           if (pc && pc.signalingState === 'have-local-offer') {
             try {
-              const answer = await decryptPayload<RTCSessionDescriptionInit>(this.cryptoKey, msg.sdp);
+              const answer = await decryptPayload<RTCSessionDescriptionInit>(remoteKey, msg.sdp);
               await pc.setRemoteDescription(new RTCSessionDescription(answer));
               await this.flushIceCandidates(msg.fromPeerId);
             } catch (e) {
@@ -609,11 +785,13 @@ export class SyncSession {
           }
         }
         break;
+      }
 
-      case 'WEBRTC_ICE':
-        if (this.cryptoKey && msg.targetPeerId === this.peerId) {
+      case 'WEBRTC_ICE': {
+        const remoteKey = this.peerKeys.get(msg.fromPeerId);
+        if (remoteKey && msg.targetPeerId === this.peerId) {
           try {
-            const candidate = await decryptPayload<RTCIceCandidateInit>(this.cryptoKey, msg.candidate);
+            const candidate = await decryptPayload<RTCIceCandidateInit>(remoteKey, msg.candidate);
             if (candidate) {
               const pc = this.peerConnections.get(msg.fromPeerId);
               if (pc && pc.remoteDescription) {
@@ -627,21 +805,29 @@ export class SyncSession {
           } catch (e) {}
         }
         break;
+      }
 
-      case 'RELAY_MUTATION':
-        if (this.cryptoKey && msg.fromPeerId !== this.peerId) {
+      case 'RELAY_MUTATION': {
+        if (msg.targetPeerId && msg.targetPeerId !== this.peerId) break;
+        const senderKey = msg.fromPeerId ? this.peerKeys.get(msg.fromPeerId) : undefined;
+        if (senderKey && msg.fromPeerId !== this.peerId) {
           try {
-            const mutation = await decryptPayload<SyncWireMutation>(this.cryptoKey, msg.envelope);
-            this.processIncomingMutation(mutation);
+            const mutation = await decryptPayload<SyncWireMutation>(senderKey, msg.envelope);
+            this.processIncomingMutation(mutation, msg.fromPeerId);
           } catch (e) {
             console.error('Failed to decrypt relay mutation', e);
           }
         }
         break;
+      }
 
       case 'PEER_LEAVE':
         if (msg.peerId) {
           this.closePeerWebRTC(msg.peerId);
+          this.peerKeys.delete(msg.peerId);
+          if (this.pendingApprovals.delete(msg.peerId)) {
+            this.events.onPendingRequestsChange?.(this.getPendingRequests());
+          }
           if (this.role !== 'host' && this.hostPeerId && msg.peerId === this.hostPeerId) {
             this.cleanupConnections();
             this.setStatus('disconnected');
@@ -698,13 +884,14 @@ export class SyncSession {
       this.iceCandidateQueues.set(remotePeerId, []);
 
       pc.onicecandidate = async (event) => {
-        if (event.candidate && this.cryptoKey) {
+        const remoteKey = this.peerKeys.get(remotePeerId);
+        if (event.candidate && remoteKey) {
           const candJson = event.candidate.toJSON ? event.candidate.toJSON() : {
             candidate: event.candidate.candidate,
             sdpMid: event.candidate.sdpMid,
             sdpMLineIndex: event.candidate.sdpMLineIndex,
           };
-          const envelope = await encryptPayload(this.cryptoKey, candJson);
+          const envelope = await encryptPayload(remoteKey, candJson);
           this.sendSignalingMessage({
             type: 'WEBRTC_ICE',
             candidate: envelope,
@@ -733,11 +920,12 @@ export class SyncSession {
         const offer = await pc.createOffer();
         await pc.setLocalDescription(offer);
 
-        if (this.cryptoKey) {
+        const remoteKey = this.peerKeys.get(remotePeerId);
+        if (remoteKey) {
           const offerInit = (offer as any).toJSON
             ? (offer as any).toJSON()
             : { type: offer.type, sdp: offer.sdp };
-          const envelope = await encryptPayload(this.cryptoKey, offerInit);
+          const envelope = await encryptPayload(remoteKey, offerInit);
           this.sendSignalingMessage({
             type: 'WEBRTC_OFFER',
             sdp: envelope,
@@ -780,11 +968,12 @@ export class SyncSession {
     const answer = await pc.createAnswer();
     await pc.setLocalDescription(answer);
 
-    if (this.cryptoKey) {
+    const remoteKey = this.peerKeys.get(remotePeerId);
+    if (remoteKey) {
       const answerInit = (answer as any).toJSON
         ? (answer as any).toJSON()
         : { type: answer.type, sdp: answer.sdp };
-      const envelope = await encryptPayload(this.cryptoKey, answerInit);
+      const envelope = await encryptPayload(remoteKey, answerInit);
       this.sendSignalingMessage({
         type: 'WEBRTC_ANSWER',
         sdp: envelope,
@@ -812,18 +1001,19 @@ export class SyncSession {
     };
 
     channel.onmessage = async (event) => {
-      if (!this.cryptoKey) return;
+      const remoteKey = this.peerKeys.get(remotePeerId);
+      if (!remoteKey) return;
       try {
         const envelope: EncryptedEnvelope = JSON.parse(event.data);
-        const mutation = await decryptPayload<SyncWireMutation>(this.cryptoKey, envelope);
-        this.processIncomingMutation(mutation);
+        const mutation = await decryptPayload<SyncWireMutation>(remoteKey, envelope);
+        this.processIncomingMutation(mutation, remotePeerId);
       } catch (err) {
         console.error('DataChannel decryption failed', err);
       }
     };
   }
 
-  private processIncomingMutation(mutation: SyncWireMutation) {
+  private processIncomingMutation(mutation: SyncWireMutation, fromPeerId?: string) {
     if (mutation.__sender && mutation.__sender === this.peerId) {
       return;
     }
@@ -880,6 +1070,17 @@ export class SyncSession {
     if (mutation.type === 'WHISPER') {
       this.events.onWhisperReceived?.(mutation.message);
     }
+
+    // In star topology with per-peer ECDH keys, Host forwards peer mutations to other peers
+    if (
+      this.role === 'host' &&
+      fromPeerId &&
+      mutation.type !== 'REQUEST_SNAPSHOT' &&
+      this.peerKeys.size > 1
+    ) {
+      this.forwardWireMutationToPeers(mutation, fromPeerId).catch(() => {});
+    }
+
     this.events.onMutationReceived?.(mutation);
   }
 
@@ -893,11 +1094,38 @@ export class SyncSession {
     }, 4000);
   }
 
+  private async sendEncryptedWireToPeer(targetPeerId: string, key: EmpanelKey, wirePayload: SyncWireMutation) {
+    const envelope = await encryptPayload(key, wirePayload);
+
+    // 1. Direct WebRTC DataChannel
+    const dc = this.dataChannels.get(targetPeerId);
+    if (dc && dc.readyState === 'open') {
+      try {
+        dc.send(JSON.stringify(envelope));
+      } catch (e) {}
+    }
+
+    // 2. Targeted E2EE relay fallback (deduplicated by __mid)
+    this.sendSignalingMessage({
+      type: 'RELAY_MUTATION',
+      envelope,
+      fromPeerId: this.peerId,
+      targetPeerId,
+    });
+  }
+
+  private async forwardWireMutationToPeers(wirePayload: SyncWireMutation, excludePeerId: string) {
+    for (const [targetPeerId, key] of this.peerKeys.entries()) {
+      if (targetPeerId === excludePeerId) continue;
+      await this.sendEncryptedWireToPeer(targetPeerId, key, wirePayload);
+    }
+  }
+
   /**
-   * Broadcasts an AES-256-GCM encrypted, ID-deduplicated mutation across all peers in the room.
+   * Broadcasts an AES-256-GCM encrypted, ID-deduplicated mutation across all approved peers.
    */
   public async sendMutation(mutation: SyncMutation) {
-    if (!this.cryptoKey) return;
+    if (this.peerKeys.size === 0) return;
     try {
       const mid = `${this.peerId}-${Date.now()}-${++this.mutationSeq}`;
       this.recordMutationId(mid);
@@ -906,23 +1134,9 @@ export class SyncSession {
         __mid: mid,
         __sender: this.peerId,
       };
-      const envelope = await encryptPayload(this.cryptoKey, wirePayload);
 
-      // 1. Multi-peer broadcast via WebSocket / BroadcastChannel signaling
-      this.sendSignalingMessage({
-        type: 'RELAY_MUTATION',
-        envelope,
-        fromPeerId: this.peerId,
-      });
-
-      // 2. Direct WebRTC DataChannels (survives relay drop; deduplicated by __mid)
-      const serialized = JSON.stringify(envelope);
-      for (const dc of this.dataChannels.values()) {
-        if (dc.readyState === 'open') {
-          try {
-            dc.send(serialized);
-          } catch (e) {}
-        }
+      for (const [targetPeerId, key] of this.peerKeys.entries()) {
+        await this.sendEncryptedWireToPeer(targetPeerId, key, wirePayload);
       }
     } catch (err) {
       console.error('Failed to send mutation', err);
@@ -1017,11 +1231,17 @@ export class SyncSession {
     this.role = null;
     this.pin = null;
     this.roomId = null;
-    this.cryptoKey = null;
-    this.pendingChallenges.clear();
+    this.qrSecret = null;
+    this.joinQrSecret = null;
+    this.localEcdh = null;
+    this.localSasCode = null;
+    this.peerKeys.clear();
+    this.pendingApprovals.clear();
     this.hostPeerId = null;
     this.seenMutationIds.clear();
     this.status = 'idle';
+    this.events.onSasReady?.(null);
+    this.events.onPendingRequestsChange?.([]);
   }
 }
 

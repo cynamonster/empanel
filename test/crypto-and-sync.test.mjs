@@ -37,20 +37,45 @@ async function importTsModule(relPath) {
   return import(dataUrl);
 }
 
-test('Production src/sync/crypto.ts: PIN generation, room derivation, E2EE round-trip & auth proof', async () => {
+test('Production src/sync/crypto.ts: 4-char room code, Ephemeral ECDH + SAS, E2EE round-trip, QR & auth proof', async () => {
   const cryptoMod = await importTsModule('src/sync/crypto.ts');
 
   const pin = cryptoMod.generatePin();
-  assert.equal(cryptoMod.isValidPin(pin), true, 'Generated PIN must be valid');
+  assert.equal(cryptoMod.isValidPin(pin), true, 'Generated 4-char room code must be valid');
   const clean = cryptoMod.normalizePin(pin);
-  assert.ok(clean.length >= 6, 'Normalized PIN should have >= 6 characters');
+  assert.equal(clean.length, 4, 'Normalized room code should have 4 characters');
 
   const roomA = await cryptoMod.deriveRoomId(pin);
   const roomB = await cryptoMod.deriveRoomId(cryptoMod.formatPin(pin).toLowerCase());
-  assert.equal(roomA, roomB, 'deriveRoomId must be case- and dash-insensitive');
+  assert.equal(roomA, roomB, 'deriveRoomId must be case-insensitive');
 
-  const hostKey = await cryptoMod.deriveKeyFromPin(pin);
-  const peerKey = await cryptoMod.deriveKeyFromPin(cryptoMod.formatPin(pin).toLowerCase());
+  // Ephemeral ECDH P-256 key agreement between Host and Second Chair
+  const hostEcdh = await cryptoMod.generateEcdhKeyPair();
+  const joinerEcdh = await cryptoMod.generateEcdhKeyPair();
+
+  const hostDerived = await cryptoMod.deriveEcdhSessionAndSas({
+    localPrivateKey: hostEcdh.privateKey,
+    localPublicKeyB64: hostEcdh.publicKeyB64,
+    remotePublicKeyB64: joinerEcdh.publicKeyB64,
+    hostPeerId: 'host-1',
+    joinerPeerId: 'peer-second-chair',
+    roomCode: pin,
+  });
+
+  const joinerDerived = await cryptoMod.deriveEcdhSessionAndSas({
+    localPrivateKey: joinerEcdh.privateKey,
+    localPublicKeyB64: joinerEcdh.publicKeyB64,
+    remotePublicKeyB64: hostEcdh.publicKeyB64,
+    hostPeerId: 'host-1',
+    joinerPeerId: 'peer-second-chair',
+    roomCode: pin,
+  });
+
+  assert.equal(hostDerived.sasCode.length, 4, 'SAS verification code must be 4 digits');
+  assert.equal(hostDerived.sasCode, joinerDerived.sasCode, 'Host and Joiner must derive identical 4-digit SAS');
+
+  const hostKey = hostDerived.sessionKey;
+  const peerKey = joinerDerived.sessionKey;
 
   const payload = {
     id: 'juror-14',
@@ -66,13 +91,17 @@ test('Production src/sync/crypto.ts: PIN generation, room derivation, E2EE round
   const decrypted = await cryptoMod.decryptPayload(peerKey, encrypted);
   assert.deepEqual(decrypted, payload);
 
-  // Wrong key must throw on AES-GCM authentication tag verification
-  let otherPin = cryptoMod.generatePin();
-  while (cryptoMod.normalizePin(otherPin) === clean) {
-    otherPin = cryptoMod.generatePin();
-  }
-  const imposterKey = await cryptoMod.deriveKeyFromPin(otherPin);
-  await assert.rejects(() => cryptoMod.decryptPayload(imposterKey, encrypted));
+  // Wrong ECDH peer key must throw on AES-GCM authentication tag verification & produce different SAS
+  const imposterEcdh = await cryptoMod.generateEcdhKeyPair();
+  const imposterDerived = await cryptoMod.deriveEcdhSessionAndSas({
+    localPrivateKey: imposterEcdh.privateKey,
+    localPublicKeyB64: imposterEcdh.publicKeyB64,
+    remotePublicKeyB64: hostEcdh.publicKeyB64,
+    hostPeerId: 'host-1',
+    joinerPeerId: 'peer-second-chair',
+    roomCode: pin,
+  });
+  await assert.rejects(() => cryptoMod.decryptPayload(imposterDerived.sessionKey, encrypted));
 
   // Challenge-proof handshake verification (bound to peerId to block cross-peer replay)
   const challenge = cryptoMod.createAuthChallenge();
@@ -84,23 +113,20 @@ test('Production src/sync/crypto.ts: PIN generation, room derivation, E2EE round
     'Proof bound to peer-second-chair must fail replay for a different peerId'
   );
 
-  const badProof = await cryptoMod.computeAuthProof(imposterKey, challenge, 'peer-second-chair');
+  const badProof = await cryptoMod.computeAuthProof(imposterDerived.sessionKey, challenge, 'peer-second-chair');
   assert.equal(await cryptoMod.verifyAuthProof(hostKey, challenge, badProof, 'peer-second-chair'), false);
 
-  // Split-key zero-knowledge guarantee: roomId depends ONLY on 4-char prefix, never the 8-char secret suffix
-  const codeA = 'K7MPQ9WX3F2B';
-  const codeB = 'K7MPZ8VN4D5C';
+  // QR fragment secret proof verification
+  const qrSecret = cryptoMod.generateQrSecret();
+  const qrProof = await cryptoMod.computeQrProof(qrSecret, challenge, 'peer-second-chair', joinerEcdh.publicKeyB64);
   assert.equal(
-    await cryptoMod.deriveRoomId(codeA),
-    await cryptoMod.deriveRoomId(codeB),
-    'Identical 4-char room prefix must route to same roomId without exposing 8-char secret'
+    await cryptoMod.verifyQrProof(qrSecret, challenge, 'peer-second-chair', joinerEcdh.publicKeyB64, qrProof),
+    true
   );
-  const keyA = await cryptoMod.deriveKeyFromPin(codeA);
-  const keyB = await cryptoMod.deriveKeyFromPin(codeB);
-  const secretEnv = await cryptoMod.encryptPayload(keyA, { whisper: 'Strike #5' });
-  await assert.rejects(
-    () => cryptoMod.decryptPayload(keyB, secretEnv),
-    'Knowing the 4-char room prefix must NOT allow decrypting another secret suffix'
+  assert.equal(
+    await cryptoMod.verifyQrProof(qrSecret, challenge, 'peer-second-chair', imposterEcdh.publicKeyB64, qrProof),
+    false,
+    'QR proof must be bound to the joiner public key'
   );
 });
 

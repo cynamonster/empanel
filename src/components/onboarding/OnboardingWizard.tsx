@@ -153,7 +153,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
       title: 'Lead Counsel Podium Pairing',
       subtitle: 'Encrypted Co-Counsel Prompter Sync',
       description:
-        'Pair Lead Counsel\'s smartphone or iPad at the lectern via QR scan or 12-character split-key session code. Second Chair can send silent whisper cues live from counsel table during questioning.',
+        'Pair Lead Counsel\'s smartphone or iPad at the lectern via QR scan or 4-character room code with Ephemeral ECDH + 4-digit host approval. Second Chair can send silent whisper cues live from counsel table during questioning.',
       actionHint: 'Click Finish Tour to start your session',
       icon: <Radio className="w-4 h-4 text-indigo-400" />,
       placement: 'bottom' as const,
