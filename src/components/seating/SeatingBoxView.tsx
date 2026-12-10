@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useLayoutEffect, useEffect } from 'react';
 import {
   DndContext,
   PointerSensor,
@@ -125,7 +125,6 @@ export const SeatingBoxView: React.FC = () => {
     useSensor(TouchSensor, { activationConstraint: { delay: 180, tolerance: 8 } })
   );
 
-  const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<'all' | 'active' | 'positive' | 'negative' | 'struck'>('all');
   const [targetSeatModal, setTargetSeatModal] = useState<{ seatNumber: number; isAlternate: boolean } | null>(null);
   const [targetSeatSearch, setTargetSeatSearch] = useState('');
@@ -146,6 +145,137 @@ export const SeatingBoxView: React.FC = () => {
   }, [confirmHoverStrike]);
 
   const panelRef = useRef<HTMLDivElement>(null);
+  const prevRectsRef = useRef<Map<string, DOMRect>>(new Map());
+  const prevAssignmentKeyRef = useRef<string | null>(null);
+  const caseIdRef = useRef<string | undefined>(activeCase?.id);
+  const animCleanupTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Reset FLIP rect measurements when switching cases
+  useEffect(() => {
+    if (caseIdRef.current !== activeCase?.id) {
+      caseIdRef.current = activeCase?.id;
+      prevRectsRef.current.clear();
+      prevAssignmentKeyRef.current = null;
+    }
+  }, [activeCase?.id]);
+
+  // Fingerprint of current panel seat assignments (changes only on seat/pull/swap/strike, not note edits or drawer resize)
+  const panelAssignmentKey = activeCase
+    ? jurors
+        .filter(j => j.seatNumber !== undefined)
+        .map(j => `${j.id}:${j.isAlternate ? 'A' : 'S'}${j.seatNumber}`)
+        .sort()
+        .join('|')
+    : '';
+
+  // FLIP animation: smoothly animate juror cards sliding across the prospective panel
+  useLayoutEffect(() => {
+    if (!panelRef.current || !activeCase) return;
+
+    const currentCards = panelRef.current.querySelectorAll<HTMLElement>('[data-panel-card-id]');
+    const currentRects = new Map<string, DOMRect>();
+    currentCards.forEach(el => {
+      const id = el.getAttribute('data-panel-card-id');
+      if (id) {
+        currentRects.set(id, el.getBoundingClientRect());
+      }
+    });
+
+    const prevKey = prevAssignmentKeyRef.current;
+    const prevRects = prevRectsRef.current;
+    prevAssignmentKeyRef.current = panelAssignmentKey;
+    prevRectsRef.current = currentRects;
+
+    // Skip animation on initial mount or when seat assignments did not change (e.g. note edits, drawer resize)
+    if (prevKey === null || prevKey === panelAssignmentKey) {
+      return;
+    }
+
+    if (animCleanupTimerRef.current) {
+      clearTimeout(animCleanupTimerRef.current);
+      animCleanupTimerRef.current = null;
+    }
+
+    const movedElements: { el: HTMLElement; deltaX: number; deltaY: number }[] = [];
+    const newElements: HTMLElement[] = [];
+
+    currentCards.forEach(el => {
+      const id = el.getAttribute('data-panel-card-id');
+      if (!id) return;
+      const rect = currentRects.get(id);
+      if (!rect) return;
+
+      // Clear any leftover inline animation styles before measuring/inverting
+      el.style.transform = '';
+      el.style.transition = '';
+      el.style.opacity = '';
+      el.style.zIndex = '';
+
+      const prevRect = prevRects.get(id);
+      if (prevRect) {
+        const deltaX = prevRect.left - rect.left;
+        const deltaY = prevRect.top - rect.top;
+        if (Math.abs(deltaX) > 2 || Math.abs(deltaY) > 2) {
+          movedElements.push({ el, deltaX, deltaY });
+        }
+      } else {
+        // Newly pulled into the panel from the pool or prefill
+        newElements.push(el);
+      }
+    });
+
+    if (movedElements.length === 0 && newElements.length === 0) return;
+
+    // 1. Invert phase: place elements back at their previous visual position instantly
+    movedElements.forEach(({ el, deltaX, deltaY }) => {
+      el.style.transform = `translate3d(${deltaX}px, ${deltaY}px, 0)`;
+      el.style.transition = 'none';
+      el.style.zIndex = '30';
+    });
+
+    newElements.forEach(el => {
+      el.style.transform = 'translate3d(40px, 12px, 0) scale(0.96)';
+      el.style.opacity = '0';
+      el.style.transition = 'none';
+      el.style.zIndex = '25';
+    });
+
+    // Force reflow
+    panelRef.current.getBoundingClientRect();
+
+    // 2. Play phase: smoothly slide elements into their new positions
+    const rafId = requestAnimationFrame(() => {
+      movedElements.forEach(({ el }) => {
+        el.style.transition = 'transform 480ms cubic-bezier(0.16, 1, 0.3, 1)';
+        el.style.transform = 'translate3d(0, 0, 0)';
+      });
+
+      newElements.forEach(el => {
+        el.style.transition = 'transform 480ms cubic-bezier(0.16, 1, 0.3, 1), opacity 360ms ease-out';
+        el.style.transform = 'translate3d(0, 0, 0) scale(1)';
+        el.style.opacity = '1';
+      });
+    });
+
+    animCleanupTimerRef.current = setTimeout(() => {
+      movedElements.forEach(({ el }) => {
+        el.style.transform = '';
+        el.style.transition = '';
+        el.style.zIndex = '';
+      });
+      newElements.forEach(el => {
+        el.style.transform = '';
+        el.style.transition = '';
+        el.style.opacity = '';
+        el.style.zIndex = '';
+      });
+      animCleanupTimerRef.current = null;
+    }, 520);
+
+    return () => {
+      cancelAnimationFrame(rafId);
+    };
+  }, [panelAssignmentKey, activeCase]);
 
   // Close target seat modal on Escape key
   useEffect(() => {
@@ -219,15 +349,6 @@ export const SeatingBoxView: React.FC = () => {
 
   // Filter matcher (determines if juror is highlighted or dimmed)
   const matchesFilter = (j: Juror): boolean => {
-    const term = search.toLowerCase();
-    const textMatches = !term ||
-      j.jurorNumber.toLowerCase().includes(term) ||
-      j.fullName.toLowerCase().includes(term) ||
-      (j.occupation && j.occupation.toLowerCase().includes(term)) ||
-      (j.strikeIntentNote && j.strikeIntentNote.toLowerCase().includes(term));
-
-    if (!textMatches) return false;
-
     if (filter === 'active') return !isJurorEliminated(j.status);
     if (filter === 'positive') return j.rating > 0;
     if (filter === 'negative') return j.rating < 0;
@@ -394,10 +515,10 @@ export const SeatingBoxView: React.FC = () => {
             isOver ? 'ring-2 ring-indigo-400' : ''
           }`}
         >
-          {/* Card Wrapper */}
+          {/* Card Wrapper with data-panel-card-id for FLIP sliding animation */}
           <div
             data-panel-card-id={juror.id}
-            className="w-full h-full"
+            className="w-full h-full will-change-transform"
           >
             <TouchDraggableJuror jurorId={juror.id} disabled={Boolean(activeQuestionId)}>
               <JurorCard
@@ -763,25 +884,10 @@ export const SeatingBoxView: React.FC = () => {
                   {jurors.length} Jurors
                 </span>
               </h3>
-              <p className="text-[11px] text-slate-400">
-                Courtroom seating gallery • Drag to swap gallery seats or drag up to panel
-              </p>
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            {/* Search */}
-            <div className="relative flex-1 sm:w-48">
-              <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-2.5" />
-              <input
-                type="text"
-                placeholder="Search gallery..."
-                value={search}
-                onChange={e => setSearch(e.target.value)}
-                className="w-full bg-slate-950 border border-slate-800 focus:border-indigo-500 rounded-lg pl-8 pr-3 py-1.5 text-xs text-slate-200 placeholder-slate-500 outline-none"
-              />
-            </div>
-
+          <div className="flex items-center gap-2">
             {/* Filter Pills */}
             <div className="flex items-center bg-slate-950 p-0.5 rounded-lg border border-slate-800 text-xs">
               {(['all', 'active', 'positive', 'negative', 'struck'] as const).map(f => (
@@ -804,7 +910,7 @@ export const SeatingBoxView: React.FC = () => {
             </div>
 
             {/* Courtroom Geometry & Aisle Adjusters */}
-            <div data-tour="gallery-controls" className="flex items-center space-x-2 flex-wrap gap-y-1.5">
+            <div data-tour="gallery-controls" className="flex items-center space-x-2 gap-y-1.5">
               {/* Vertical Aisle Walkway Simple On/Off Toggle */}
               <button
                 type="button"

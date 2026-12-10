@@ -451,10 +451,14 @@ export const JurorDetailDrawer: React.FC = () => {
 
   if (!juror) {
     return (
-      <aside
-        ref={drawerRef}
-        className="no-print w-0 translate-x-full opacity-0 pointer-events-none border-l-0 overflow-hidden flex-shrink-0 h-full bg-slate-900 transition-all duration-200 ease-in-out"
-      />
+      <>
+        {null}
+        <aside
+          data-tour="juror-drawer"
+          ref={drawerRef}
+          className="no-print fixed inset-y-0 right-0 z-40 lg:static lg:z-20 transition-all duration-200 ease-in-out flex-shrink-0 h-full bg-slate-900 border-l border-slate-800 flex flex-col shadow-2xl overflow-hidden w-0 translate-x-full opacity-0 pointer-events-none border-l-0"
+        />
+      </>
     );
   }
 
