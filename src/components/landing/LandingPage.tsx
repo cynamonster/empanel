@@ -92,9 +92,6 @@ export const LandingPage: React.FC<LandingPageProps> = ({
               <span className="font-extrabold text-lg tracking-tight bg-gradient-to-r from-indigo-300 via-indigo-100 to-white bg-clip-text text-transparent">
                 EMPANEL
               </span>
-              <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-indigo-950/90 text-indigo-300 border border-indigo-800/60">
-                v1.0 Ready
-              </span>
             </div>
             <p className="text-[11px] text-slate-400 hidden sm:block">Tactical Voir Dire & Jury Selection</p>
           </div>
@@ -134,16 +131,15 @@ export const LandingPage: React.FC<LandingPageProps> = ({
 
         <div className="max-w-5xl mx-auto text-center relative z-10">
           <div className="inline-flex items-center space-x-2 px-3 py-1 rounded-full bg-slate-900/90 border border-indigo-500/30 text-indigo-300 text-xs font-medium mb-6 shadow-sm">
-            <Sparkles className="w-3.5 h-3.5 text-indigo-400" />
-            <span>Built Specifically for Criminal & Civil Trial Lawyers</span>
+            <span>Built for Criminal & Civil Trial Lawyers</span>
           </div>
 
           <h1 className="text-4xl sm:text-6xl font-extrabold tracking-tight text-white mb-6 leading-[1.12]">
-            The Tactical <span className="bg-gradient-to-r from-indigo-400 via-indigo-200 to-indigo-400 bg-clip-text text-transparent">Voir Dire</span> Command Center
+            A <span className="bg-gradient-to-r from-indigo-400 via-indigo-200 to-indigo-400 bg-clip-text text-transparent">Voir Dire</span> Note-Taking App
           </h1>
 
           <p className="text-base sm:text-xl text-slate-300 max-w-3xl mx-auto mb-10 leading-relaxed font-normal">
-            Offline-first courtroom seating, real-time strike telemetry, and zero-knowledge encrypted second chair sync. Make decisive peremptory strikes with confidence.
+            Visually match courtroom seating, track planned and granted strikes, and colaborate live in syncronized sessions.
           </p>
 
           {/* Action CTAs */}
